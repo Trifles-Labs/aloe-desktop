@@ -1,6 +1,6 @@
 use chrono::Utc;
 use serde_json::{json, Value};
-use std::{process::Stdio, time::Duration};
+use std::{path::{Path, PathBuf}, process::Stdio, time::Duration};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::process::Command;
 use tokio_tungstenite::tungstenite::Message;
@@ -8,7 +8,7 @@ use tokio_tungstenite::tungstenite::Message;
 use crate::browser::dispatch_browser;
 use crate::code_tools::{glob_files, grep_files, write_text_file};
 use crate::computer::{capture_desktop_screenshot, dispatch_desktop_control};
-use crate::config::{add_recent, debug_log, rescan_folder_contexts, save_config, AppState, COMMAND_TIMEOUT_SECONDS, MAX_REMEMBERED_JOBS};
+use crate::config::{add_recent, config_path, debug_log, rescan_folder_contexts, save_config, AppState, COMMAND_TIMEOUT_SECONDS, MAX_REMEMBERED_JOBS};
 use crate::fs::{
     apply_patch, assert_granted, attach_file, create_file, create_folder, delete_file,
     delete_folder, input_string, list_files, read_file, truncate_text, update_file, update_folder,
@@ -129,6 +129,58 @@ pub async fn run_command(config: AgentConfig, input: Value) -> Result<Value, Str
 
 // ── Result reporting ──────────────────────────────────────────────────────────
 
+fn result_outbox(config: &AgentConfig) -> Option<PathBuf> {
+    let agent_id = config.agent_id.as_deref().filter(|id| is_job_id(id))?;
+    Some(config_path().ok()?.with_file_name("job-results").join(agent_id))
+}
+
+fn is_job_id(id: &str) -> bool {
+    id.len() == 24 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+async fn deliver_result(state: &AppState, config: &AgentConfig, job_id: &str, body: &Value) -> bool {
+    let Some(credential) = &config.credential else { return false };
+    let response = state.client
+        .post(format!("{}/api/agent/jobs/{job_id}/result", config.api_url))
+        .bearer_auth(credential)
+        .timeout(Duration::from_secs(5))
+        .json(body)
+        .send()
+        .await;
+    match response {
+        Ok(response) => response.status().is_success(),
+        Err(error) => {
+            debug_log("job", "post_result_error", format!("job_id={job_id} err={error}"));
+            false
+        }
+    }
+}
+
+async fn retry_stored_result(state: &AppState, config: &AgentConfig, path: &Path) -> bool {
+    let Some(job_id) = path.file_stem().and_then(|value| value.to_str()).filter(|id| is_job_id(id)) else {
+        return false;
+    };
+    let Ok(bytes) = tokio::fs::read(path).await else { return false };
+    let Ok(body) = serde_json::from_slice(&bytes) else { return false };
+    if !deliver_result(state, config, job_id, &body).await {
+        return false;
+    }
+    let _ = tokio::fs::remove_file(path).await;
+    true
+}
+
+pub async fn retry_job_results(state: &AppState, config: &AgentConfig) {
+    let Some(directory) = result_outbox(config) else { return };
+    let Ok(mut entries) = tokio::fs::read_dir(directory).await else { return };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let path = entry.path();
+        if path.extension().and_then(|value| value.to_str()) == Some("json") {
+            retry_stored_result(state, config, &path).await;
+            break;
+        }
+    }
+}
+
 pub async fn post_result(
     state: &AppState,
     config: &AgentConfig,
@@ -137,19 +189,26 @@ pub async fn post_result(
     result: Option<Value>,
     error: Option<String>,
 ) {
-    let Some(credential) = &config.credential else {
-        debug_log("job", "post_result_skipped", format!("job_id={job_id} reason=no_credential"));
-        return;
-    };
-    let resp = state.client
-        .post(format!("{}/api/agent/jobs/{job_id}/result", config.api_url))
-        .bearer_auth(credential)
-        .json(&json!({ "status": status, "result": result, "error": error }))
-        .send()
-        .await;
-    match resp {
-        Ok(r) => debug_log("job", "post_result", format!("job_id={job_id} status={status} http={}", r.status())),
-        Err(e) => debug_log("job", "post_result_error", format!("job_id={job_id} status={status} err={e}")),
+    let body = json!({ "status": status, "result": result, "error": error });
+    let path = if is_job_id(job_id) { result_outbox(config) } else { None };
+    let mut stored = None;
+    if let Some(directory) = path {
+        let target = directory.join(format!("{job_id}.json"));
+        let temporary = target.with_extension("tmp");
+        let saved = async {
+            tokio::fs::create_dir_all(&directory).await?;
+            tokio::fs::write(&temporary, body.to_string()).await?;
+            tokio::fs::rename(&temporary, &target).await
+        }.await;
+        match saved {
+            Ok(()) => stored = Some(target),
+            Err(error) => debug_log("job", "outbox_write_failed", format!("job_id={job_id} err={error}")),
+        }
+    }
+    if deliver_result(state, config, job_id, &body).await {
+        if let Some(path) = stored {
+            let _ = tokio::fs::remove_file(path).await;
+        }
     }
 }
 
@@ -253,7 +312,10 @@ pub async fn execute_job(app: AppHandle, job: AgentJob) {
     }
 
     let input_snapshot = job.input.clone();
-    let result = dispatch_tool(&app, &state, &config, &job).await;
+    let result = match begin_job(&state, &config, &job.id).await {
+        Ok(()) => dispatch_tool(&app, &state, &config, &job).await,
+        Err(error) => Err(error),
+    };
     let (status, output, error) = outcome(result);
     // The desktop agent waits on every Cua step, so its result goes over the open socket first,
     // which skips a new HTTPS request. The POST still follows as the reliable path, in case the
@@ -279,7 +341,10 @@ pub async fn execute_job(app: AppHandle, job: AgentJob) {
 /// chat card can show what cleared the command alongside what the command did.
 async fn run_approved_command(app: &AppHandle, state: &tauri::State<'_, AppState>, config: &AgentConfig, job: AgentJob, approval: Value) {
     let input_snapshot = job.input.clone();
-    let result = dispatch_tool(app, state, config, &job).await;
+    let result = match begin_job(state, config, &job.id).await {
+        Ok(()) => dispatch_tool(app, state, config, &job).await,
+        Err(error) => Err(error),
+    };
     let result = result.map(|value| with_approval(value, approval));
     let (status, output, error) = outcome(result);
     post_result(state, config, &job.id, status, output.clone(), error.clone()).await;
@@ -382,6 +447,7 @@ fn queue_for_approval(state: &tauri::State<AppState>, app: &AppHandle, job: Agen
     };
     let pending = PendingApproval {
         job_id: job.id.clone(),
+        expires_at: job.expires_at,
         job_kind: job.kind.clone(),
         conversation_id: job.conversation_id.clone(),
         command,
@@ -435,6 +501,10 @@ pub async fn resolve_pending_approval(app: &AppHandle, job_id: &str, approved: b
     };
     let config = state.config.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
 
+    if approved && pending.expires_at.is_some_and(|expires_at| expires_at <= Utc::now()) {
+        return Err("This desktop approval has expired.".to_string());
+    }
+
     if !approved {
         // Reaches the model as the tool call's error (see runLocalJob in the backend), so it is
         // phrased as something the model can act on rather than a status code.
@@ -446,6 +516,11 @@ pub async fn resolve_pending_approval(app: &AppHandle, job_id: &str, approved: b
         return Ok(());
     }
 
+    if let Err(error) = begin_job(&state, &config, &pending.job_id).await {
+        post_result(&state, &config, &pending.job_id, "failed", None, Some(error.clone())).await;
+        return Err(error);
+    }
+
     if pending.job_kind == "run_skill_script" {
         let mut stored = state.config.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         crate::skills::trust(&mut stored, &pending.input);
@@ -455,6 +530,7 @@ pub async fn resolve_pending_approval(app: &AppHandle, job_id: &str, approved: b
     let input_val = pending.input.clone();
     let job = AgentJob {
         id: pending.job_id.clone(),
+        expires_at: pending.expires_at,
         kind: pending.job_kind.clone(),
         input: input_val.clone(),
         conversation_id: pending.conversation_id.clone(),
@@ -472,12 +548,29 @@ pub async fn resolve_pending_approval(app: &AppHandle, job_id: &str, approved: b
     Ok(())
 }
 
+async fn begin_job(state: &AppState, config: &AgentConfig, job_id: &str) -> Result<(), String> {
+    let credential = config.credential.as_ref().ok_or("This desktop is signed out.")?;
+    state.client
+        .post(format!("{}/api/agent/jobs/{job_id}/begin", config.api_url))
+        .bearer_auth(credential)
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+        .map_err(|error| format!("Could not verify the desktop job: {error}"))?
+        .error_for_status()
+        .map_err(|_| "This desktop job could not be verified or is no longer active.".to_string())?;
+    Ok(())
+}
+
 pub async fn dispatch_tool(
     app: &AppHandle,
     state: &tauri::State<'_, AppState>,
     config: &AgentConfig,
     job: &AgentJob,
 ) -> Result<Value, String> {
+    if job.expires_at.is_some_and(|expires_at| expires_at <= Utc::now()) {
+        return Err("This desktop job has expired.".to_string());
+    }
     // This job may also use its own conversation's scratch folder, and no other's (scratchpad.rs).
     let mut scoped;
     let config = match crate::scratchpad::session_for_job(job.conversation_id.as_deref(), &job.input) {

@@ -907,6 +907,10 @@ async fn reply(app: &AppHandle, speaker: &Speaker, generation: u64, backend: &Ba
 async fn ask(app: &AppHandle, speaker: &Speaker, generation: u64, backend: &Backend, prompt: Prompt) {
     debug_log("voice", "prompt", format!("{prompt:?}"));
     speaker.flush().await;
+    if prompt.needs_visual_review() {
+        speaker.say_always("Review the full command in Aloe’s approvals before deciding.");
+        return;
+    }
     let view = match &prompt {
         Prompt::Question { question, options, .. } => PromptView {
             text: question.clone(),
@@ -938,8 +942,7 @@ async fn ask(app: &AppHandle, speaker: &Speaker, generation: u64, backend: &Back
         let Ok(heard) = heard.await else { break };
         debug_log("voice", "prompt_answer", format!("heard={heard:?}"));
         answer = prompt.understand(&heard);
-        // "Sure, go for it", "the second one I guess": the word matcher can't place these, so
-        // the backend gets one try at it before Aloe asks again.
+        // A loosely worded option can use a second opinion. Approvals require an exact answer.
         if answer == Answer::Unclear && prompt.wants_second_opinion(&heard) {
             if let Some(reply) = backend.interpret_answer(&prompt.read_back(), &heard, prompt.interpret_options()).await {
                 answer = prompt.answer_from_interpretation(&reply);

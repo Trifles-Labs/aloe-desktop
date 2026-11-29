@@ -63,7 +63,10 @@ fn get_config(state: State<AppState>) -> AgentConfig {
 
 #[tauri::command]
 fn get_pending_approvals(state: State<AppState>) -> Vec<PendingApproval> {
-    state.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    let now = chrono::Utc::now();
+    let mut pending = state.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    pending.retain(|approval| approval.expires_at.is_none_or(|expiry| expiry > now));
+    pending.clone()
 }
 
 #[tauri::command]

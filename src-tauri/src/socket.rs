@@ -157,7 +157,7 @@ async fn run_connected_loop(
 ) {
     let (mut write, mut read) = socket.split();
     let command_trust_mode = app.state::<AppState>().config.lock().unwrap_or_else(std::sync::PoisonError::into_inner).command_trust_mode.clone();
-    let _ = write.send(Message::Text(json!({ "type": "hello", "commandTrustMode": command_trust_mode }).to_string().into())).await;
+    let _ = write.send(Message::Text(json!({ "type": "hello", "commandTrustMode": command_trust_mode, "checksJobStart": true }).to_string().into())).await;
     let mut heartbeat = tokio::time::interval(Duration::from_millis(SOCKET_HEARTBEAT_MS));
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // The names and descriptions of the skills in ~/.agents/skills (local_skills.rs), sent on
@@ -165,6 +165,7 @@ async fn run_connected_loop(
     let mut local_skill_index = crate::local_skills::index_message(&crate::local_skills::scan()).to_string();
     let _ = write.send(Message::Text(local_skill_index.clone().into())).await;
     let mut ticks: u64 = 0;
+    let mut result_retry: Option<tokio::task::JoinHandle<()>> = None;
 
     // Lets code outside this loop (queue_for_approval, on the executor side) push a message onto
     // this specific live connection — e.g. syncing a newly queued local-command approval to the
@@ -190,6 +191,14 @@ async fn run_connected_loop(
                     return;
                 }
                 ticks += 1;
+                if result_retry.as_ref().is_none_or(|task| task.is_finished()) {
+                    let app = app.clone();
+                    result_retry = Some(tokio::spawn(async move {
+                        let state = app.state::<AppState>();
+                        let config = state.config.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+                        crate::executor::retry_job_results(&state, &config).await;
+                    }));
+                }
                 if ticks % LOCAL_SKILL_RESCAN_TICKS == 0 {
                     let index = crate::local_skills::index_message(&crate::local_skills::scan()).to_string();
                     if index != local_skill_index {

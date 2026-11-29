@@ -53,11 +53,9 @@ pub fn assert_safe_write(path: &Path, input: &Value) -> Result<(), String> {
     }
     let normalized = path.to_string_lossy().replace('\\', "/").to_lowercase();
     let filename = path.file_name().map(|v| v.to_string_lossy().to_lowercase()).unwrap_or_default();
-    let blocked = normalized.contains("/.git/")
-        || normalized.contains("/node_modules/")
-        || normalized.contains("/dist/")
-        || normalized.contains("/build/")
-        || normalized.contains("/.next/")
+    let blocked = normalized.split('/').any(|component| {
+        matches!(component, ".git" | "node_modules" | "dist" | "build" | ".next")
+    })
         || filename == ".env"
         || filename.starts_with(".env.")
         || filename.ends_with(".pem")
@@ -349,6 +347,23 @@ pub fn update_folder(config: &AgentConfig, input: &Value) -> Result<Value, Strin
     Ok(json!({ "path": path.to_string_lossy(), "newPath": new_path.to_string_lossy(), "updated": true }))
 }
 
+fn check_recursive_delete(path: &Path) -> Result<(), String> {
+    for entry in fs::read_dir(path).map_err(|error| error.to_string())? {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let child = entry.path();
+        assert_safe_write(&child, &Value::Null)?;
+        let file_type = entry.file_type().map_err(|error| error.to_string())?;
+        if file_type.is_dir() {
+            let resolved = fs::canonicalize(&child).map_err(|error| error.to_string())?;
+            if resolved != child {
+                return Err(format!("Recursive deletion cannot verify directory: {}", child.display()));
+            }
+            check_recursive_delete(&child)?;
+        }
+    }
+    Ok(())
+}
+
 pub fn delete_folder(config: &AgentConfig, input: &Value) -> Result<Value, String> {
     let path = assert_granted(config, &input_string(input, "path")?)?;
     assert_safe_write(&path, input)?;
@@ -356,6 +371,7 @@ pub fn delete_folder(config: &AgentConfig, input: &Value) -> Result<Value, Strin
         return Err(format!("Path is not a folder: {}", path.display()));
     }
     if input.get("recursive").and_then(Value::as_bool).unwrap_or(false) {
+        check_recursive_delete(&path)?;
         fs::remove_dir_all(&path).map_err(|e| e.to_string())?;
     } else {
         fs::remove_dir(&path).map_err(|e| e.to_string())?;
@@ -728,6 +744,22 @@ mod tests {
         approved["allowSensitive"] = json!(true);
         update_file(&config, &approved).expect("an approved write should go through");
         assert_eq!(fs::read_to_string(&file).unwrap(), "A=2\n");
+    }
+
+    #[test]
+    fn recursive_delete_leaves_the_tree_intact_when_a_descendant_is_protected() {
+        let root = temp_project("recursive_delete_protected");
+        let folder = root.join("project");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("regular.txt"), "keep me").unwrap();
+        fs::write(folder.join(".env"), "keep me too").unwrap();
+        let config = config_granting(&root);
+        let input = json!({ "path": folder.to_string_lossy(), "recursive": true });
+
+        assert!(delete_folder(&config, &input).unwrap_err().contains("sensitive"));
+        assert!(folder.join(".env").is_file());
+        assert!(folder.join("regular.txt").is_file());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

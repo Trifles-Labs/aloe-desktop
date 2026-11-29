@@ -179,6 +179,8 @@ pub struct RecentAction {
 #[serde(rename_all = "camelCase")]
 pub struct PendingApproval {
     pub job_id: String,
+    #[serde(skip)]
+    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
     pub job_kind: String,
     /// Conversation the job came from, carried through the approval queue so the command runs
     /// against the same folder scope it was validated against.
@@ -213,6 +215,8 @@ pub struct JobList {
 #[derive(Debug, Clone, Deserialize)]
 pub struct AgentJob {
     pub id: String,
+    #[serde(default, rename = "expiresAt")]
+    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
     #[serde(rename = "type")]
     pub kind: String,
     pub input: Value,

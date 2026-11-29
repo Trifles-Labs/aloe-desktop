@@ -88,6 +88,10 @@ impl Prompt {
         matches!(self, Prompt::ConnectorApproval { .. } | Prompt::CommandApproval { .. })
     }
 
+    pub fn needs_visual_review(&self) -> bool {
+        matches!(self, Prompt::CommandApproval { command, .. } if command.chars().count() > 120)
+    }
+
     /// Whether an answer `understand` called Unclear is worth a second opinion from the backend.
     /// Not for free text (nothing to interpret) or multi-select (several picks don't map to one).
     /// Never for anything with a "no" word in it: `understand` already refuses those, and an
@@ -99,7 +103,7 @@ impl Prompt {
         match self {
             Prompt::Question { mode: QuestionMode::Single, options, .. } => options.len() >= 2,
             Prompt::Question { .. } => false,
-            _ => true,
+            _ => false,
         }
     }
 
@@ -217,6 +221,14 @@ fn describe_action(action: &Value) -> String {
     if let Some(start) = field("start").or_else(|| field("startTime")) {
         said.push_str(&format!(", starting {start}"));
     }
+    if let Some(attachments) = preview.get("attachments").and_then(Value::as_array) {
+        let names: Vec<&str> = attachments.iter().filter_map(|item| {
+            item.as_str().or_else(|| item.get("filename").and_then(Value::as_str))
+        }).collect();
+        if !names.is_empty() {
+            said.push_str(&format!(", with {}", names.join(", ")));
+        }
+    }
     said.push('.');
     said
 }
@@ -283,16 +295,17 @@ fn affirmative_option(options: &[Choice]) -> Option<&Choice> {
 }
 
 /// Strict yes/no. Any "no" word anywhere wins, so "yes, no wait" and "don't send it" are no; a
-/// yes needs one of a short list of words and nothing that negates it.
+/// yes must match a complete phrase from a short list.
 pub fn match_yes_no(heard: &str) -> Answer {
     const NO: [&str; 13] = ["no", "nope", "don't", "dont", "do not", "stop", "cancel", "deny", "reject", "wait", "never", "not", "nah"];
     const YES: [&str; 14] = ["yes", "yeah", "yep", "yup", "sure", "approve", "approved", "allow", "ok", "okay", "go ahead", "do it", "send it", "confirm"];
     let said = words(heard);
-    let joined = format!(" {} ", said.join(" "));
+    let phrase = said.join(" ");
+    let joined = format!(" {phrase} ");
     let has = |phrase: &str| joined.contains(&format!(" {phrase} "));
     if NO.iter().any(|w| has(w)) {
         Answer::No
-    } else if YES.iter().any(|w| has(w)) {
+    } else if YES.contains(&phrase.as_str()) {
         Answer::Yes
     } else {
         Answer::Unclear
@@ -412,7 +425,7 @@ mod tests {
     #[test]
     fn second_opinion_only_where_it_can_help() {
         let approval = Prompt::CommandApproval { job_id: "j".into(), command: "npm test".into(), reason: String::new() };
-        assert!(approval.wants_second_opinion("sounds good to me"));
+        assert!(!approval.wants_second_opinion("sounds good to me"));
         assert!(!approval.wants_second_opinion("hmm, not now"), "a no word is final");
         assert!(!approval.wants_second_opinion("  "));
         let single = Prompt::Question { id: "q".into(), question: "Which?".into(), mode: QuestionMode::Single, options: options(&["Downloads", "Desktop"]) };
@@ -450,13 +463,13 @@ mod tests {
 
     #[test]
     fn yes_needs_a_clear_yes_and_any_no_wins() {
-        for yes in ["Yes.", "yeah go ahead", "Okay, send it", "approve", "sure"] {
+        for yes in ["Yes.", "go ahead", "send it", "approve", "sure"] {
             assert_eq!(match_yes_no(yes), Answer::Yes, "{yes}");
         }
         for no in ["No.", "yes, no wait", "don't send it", "do not do that", "stop", "cancel it", "not yet"] {
             assert_eq!(match_yes_no(no), Answer::No, "{no}");
         }
-        for unclear in ["maybe", "what was that", "hmm", ""] {
+        for unclear in ["maybe", "what was that", "hmm", "yes if it has the attachment", ""] {
             assert_eq!(match_yes_no(unclear), Answer::Unclear, "{unclear}");
         }
     }
