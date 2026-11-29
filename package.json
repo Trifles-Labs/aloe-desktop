@@ -11,7 +11,7 @@
     "build": "tsc --noEmit && vite build"
   },
   "dependencies": {
-    "@aloe/ui": "git+ssh://git@github.com/Trifles-Labs/aloe-ui.git#2979d9e89fa64d79b0402d10a38d852dce967498",
+    "@aloe/ui": "git+ssh://git@github.com/Trifles-Labs/aloe-ui.git#a8c93d84fe20b712b804b249e80f6cfb1cc5cd75",
     "@codemirror/lang-css": "6.3.1",
     "@codemirror/lang-html": "6.4.11",
     "@codemirror/lang-javascript": "6.2.4",
