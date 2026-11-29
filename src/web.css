@@ -28,6 +28,13 @@ html {
 * {
   overscroll-behavior: contain;
 }
+/* An overflow-hidden box (the skills list, cards) is a scroll container that can't scroll, so
+   "contain" made it swallow the wheel instead of handing it to the page behind it. */
+.overflow-hidden,
+.overflow-x-hidden,
+.overflow-y-hidden {
+  overscroll-behavior: auto;
+}
 
 :root {
   --font-geist-sans: "Geist Variable";
