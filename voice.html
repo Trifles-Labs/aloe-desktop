@@ -89,27 +89,23 @@
       }
       #root[data-content] .inner { padding-bottom: calc(10px * var(--scale)); }
 
-      .head { display: flex; align-items: center; gap: calc(8px * var(--scale)); height: calc(26px * var(--scale)); }
+      .head { display: flex; align-items: center; gap: calc(9px * var(--scale)); height: calc(34px * var(--scale)); }
+      /* The orb: one of the thinking-orbs set (voice-orb.ts picks which), in the phase's tint, on a
+         soft disc. The ring around it swells with the voice level (--halo, 0 to 1, set per frame),
+         which is how you can see you are being heard now the orb itself does not follow your voice. */
       .orb {
         position: relative; flex: none;
-        width: calc(38px * var(--scale)); height: calc(22px * var(--scale));
+        width: calc(30px * var(--scale)); height: calc(30px * var(--scale));
+        display: grid; place-items: center;
         border-radius: 999px;
-        background:
-          radial-gradient(circle at 32% 28%, rgb(255 255 255 / 0.3), transparent 55%),
-          radial-gradient(circle at 50% 60%, rgb(var(--tint)), rgb(var(--moss-deep)));
-        box-shadow: 0 0 0 1px rgb(255 255 255 / 0.1), 0 0 calc(10px + var(--halo, 0) * 20px) rgb(var(--tint) / 0.5);
-        transition: background 300ms ease;
+        color: rgb(var(--tint));
+        background: rgb(var(--tint) / 0.1);
+        box-shadow:
+          0 0 0 1px rgb(var(--tint) / calc(0.22 + var(--halo, 0) * 0.5)),
+          0 0 calc(6px + var(--halo, 0) * 22px) rgb(var(--tint) / calc(0.12 + var(--halo, 0) * 0.45));
+        transition: color 300ms ease, background-color 300ms ease;
       }
-      .bars { position: absolute; inset: 0; width: 100%; height: 100%; border-radius: inherit; }
-      /* Thinking: a sheen sweeps around the orb. */
-      .orb::before {
-        content: ""; position: absolute; inset: 0; border-radius: inherit; opacity: 0;
-        background: conic-gradient(from var(--spin, 0deg), transparent 0 60%, rgb(255 255 255 / 0.45) 80%, transparent 95%);
-        transition: opacity 300ms ease;
-      }
-      [data-phase="thinking"] .orb::before, [data-phase="transcribing"] .orb::before { opacity: 1; animation: spin 1.2s linear infinite; }
-      @property --spin { syntax: "<angle>"; inherits: false; initial-value: 0deg; }
-      @keyframes spin { to { --spin: 360deg; } }
+      .orb svg { display: block; }
       /* Asking: one ping, so the change is seen as well as heard. */
       .ring { position: absolute; inset: 0; border-radius: inherit; box-shadow: 0 0 0 2px rgb(var(--gold-rgb)); opacity: 0; }
       [data-phase="asking"] .ring { animation: ping 900ms var(--ease-out) 1; }
@@ -384,8 +380,7 @@
       [data-contrast="high"] .island { box-shadow: inset 0 0 0 3px #ffd400; -webkit-backdrop-filter: none; backdrop-filter: none; }
       [data-contrast="high"] .body { -webkit-mask-image: none !important; mask-image: none !important; scrollbar-color: #fff #000; }
       [data-contrast="high"] #root[data-reading] .reply .wd[data-now] { background-color: #ffd400; box-shadow: 0 0 0 0.14em #ffd400; color: #000; }
-      [data-contrast="high"] .orb { background: #000; box-shadow: 0 0 0 2px #ffd400; }
-      [data-contrast="high"] .orb::before { display: none; }
+      [data-contrast="high"] .orb { background: #000; box-shadow: 0 0 0 2px #ffd400; color: #ffd400; }
       [data-contrast="high"] [data-phase="thinking"] .label, [data-contrast="high"] .label { animation: none; background: none; color: var(--cream); }
       [data-contrast="high"] .stop { background: #ffd400; color: #000; }
       [data-contrast="high"] .close { background: #000; box-shadow: inset 0 0 0 2px #fff; color: #fff; }
@@ -393,7 +388,7 @@
 
       @media (prefers-reduced-motion: reduce) {
         .island, #root[data-open] .island { transform: translate(-50%, 0); transition: opacity 160ms linear; }
-        .orb::before, .ring, [data-phase="error"] .orb, .label, .w, .rewrite, .ask-options li, #root[data-control] .stop { animation: none !important; }
+        .ring, [data-phase="error"] .orb, .label, .w, .rewrite, .ask-options li, #root[data-control] .stop { animation: none !important; }
         .reply .wd { transition: none; }
         .clear-marks { transition: opacity 160ms linear; }
         .pen { display: none; }
@@ -410,7 +405,7 @@
         <div class="inner" id="inner">
           <div class="head">
             <div class="orb" id="orb" aria-hidden="true">
-              <canvas class="bars" id="bars"></canvas>
+              <svg id="orb-svg"></svg>
               <span class="ring"></span>
             </div>
             <span class="label" id="label" aria-hidden="true"></span>

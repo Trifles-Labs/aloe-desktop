@@ -2,6 +2,7 @@ import "@fontsource-variable/geist";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { mountOrb } from "@aloe/ui/components/ui/orb/orb-core";
 import { disableBrowserContextMenu } from "./lib/context-menu";
 
 disableBrowserContextMenu();
@@ -14,8 +15,16 @@ const root = document.getElementById("root")!;
 
 document.documentElement.dataset.part = getCurrentWindow().label === "control-pill" ? "pill" : "glow";
 
+/* The pill carries the pointer orb (Aloe is using the computer); the glow window has no pill, so it
+   mounts nothing. It only moves while the pill shows. */
+const pillOrbSvg = document.getElementById("pill-orb") as SVGSVGElement | null;
+const pillOrb = pillOrbSvg && document.documentElement.dataset.part === "pill" ? mountOrb(pillOrbSvg, { state: "using", size: 20 }) : null;
+pillOrb?.pause();
+
 const setActive = (active: boolean) => {
   root.dataset.active = String(active);
+  if (active) pillOrb?.play();
+  else pillOrb?.pause();
 };
 
 /* overlay.rs calls this directly (WebviewWindow::eval). The event below is a second path; the

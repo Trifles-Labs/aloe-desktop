@@ -61,12 +61,8 @@
         -webkit-user-select: none;
       }
       [data-active="true"] .pill { transform: translateY(0); }
-      .dot {
-        width: 8px; height: 8px; flex: none; border-radius: 999px;
-        background: rgb(var(--glow));
-        animation: breathe-dot 1.6s var(--ease-in-out) infinite alternate;
-      }
-      @keyframes breathe-dot { from { opacity: 0.45; } to { opacity: 1; } }
+      /* The pointer orb: Aloe is driving the computer (see overlay.ts). */
+      .pill-orb { display: block; flex: none; color: rgb(var(--glow)); }
       .label { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
       .stop {
         flex: none; height: 28px; padding: 0 12px;
@@ -84,7 +80,7 @@
       /* Gentler, not absent: the fades stay, the travel and the breathing go. */
       @media (prefers-reduced-motion: reduce) {
         .pill, [data-active="true"] .pill { transform: none; }
-        .glow::after, .dot { animation: none; }
+        .glow::after { animation: none; }
         .glow::after { opacity: 0.5; }
       }
     </style>
@@ -93,7 +89,7 @@
     <div id="root" data-active="false">
       <div class="glow" aria-hidden="true"></div>
       <div class="pill" role="status">
-        <span class="dot" aria-hidden="true"></span>
+        <svg class="pill-orb" id="pill-orb" width="20" height="20" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true"></svg>
         <span class="label">Aloe is using your computer</span>
         <button type="button" class="stop" id="stop">Stop</button>
       </div>

@@ -1,6 +1,8 @@
 import "@fontsource-variable/geist";
 import { invoke } from "@tauri-apps/api/core";
 import "./voice-drawing";
+import { mountOrb } from "@aloe/ui/components/ui/orb/orb-core";
+import { voiceOrb, type OrbSpec } from "./voice-orb";
 import { markdownBlocks } from "./voice-writing";
 import { disableBrowserContextMenu } from "./lib/context-menu";
 
@@ -8,7 +10,7 @@ disableBrowserContextMenu();
 
 /* The push-to-talk overlay (voice.html). No React, like overlay.ts: voice/overlay.rs owns the
    state and pushes it in whole with window.eval; this renders it, and runs one animation loop
-   that springs the island to fit its content, smooths the voice level, and draws the bars. The
+   that springs the island to fit its content, smooths the voice level, and keeps the orb. The
    loop only runs while the overlay shows. */
 
 type Phase = "idle" | "listening" | "transcribing" | "thinking" | "speaking" | "asking" | "done" | "error";
@@ -54,8 +56,7 @@ const askText = $("ask-text");
 const askOptions = $("ask-options");
 const askHint = $("ask-hint");
 const live = $("live");
-const bars = $("bars") as HTMLCanvasElement;
-const pen = bars.getContext("2d")!;
+const orbSvg = $("orb-svg") as unknown as SVGSVGElement;
 
 const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
 /* Where the island sits from the top of the screen, as in voice.html. */
@@ -247,6 +248,31 @@ const onSpoken = (now: Spoken | null) => {
   light(sentence.map[k], sentence.map[k]);
 };
 
+/* ---- The orb ----
+   The same orbs as Aloe's chat (voice-orb.ts decides which). The island's own glow ring, driven by
+   the voice level in the loop below, is what shows that you are being heard. A new orb is mounted
+   only when its look changes, since render() runs on every state push. */
+const TEXT_SCALE: Record<string, number> = { s: 0.9, m: 1, l: 1.25, xl: 1.55 };
+const ORB_PX = 24;
+let orbKey = "";
+let orbHandle: ReturnType<typeof mountOrb> | null = null;
+const setOrb = (next: OrbSpec, textSize: string, held: boolean) => {
+  const size = Math.round(ORB_PX * (TEXT_SCALE[textSize] ?? 1));
+  const key = `${next.state}/${next.variant ?? ""}/${size}`;
+  if (key !== orbKey) {
+    orbKey = key;
+    orbHandle?.destroy();
+    orbSvg.setAttribute("width", String(size));
+    orbSvg.setAttribute("height", String(size));
+    orbSvg.setAttribute("viewBox", `0 0 ${size} ${size}`);
+    orbSvg.setAttribute("fill", "currentColor");
+    orbHandle = mountOrb(orbSvg, { state: next.state, variant: next.variant, size } as Parameters<typeof mountOrb>[1]);
+  }
+  // Done and error hold the orb still on its frame.
+  if (held) orbHandle?.pause();
+  else orbHandle?.play();
+};
+
 const setLabel = (text: string, control: boolean) => {
   label.toggleAttribute("data-control", control);
   if (label.textContent === text) return;
@@ -296,7 +322,11 @@ const render = (view: View) => {
   const replyText = plain(view.reply);
   const prompt = view.phase === "asking" ? view.prompt : null;
   const working = view.control && (view.phase === "thinking" || view.phase === "transcribing");
-  setLabel(working ? CONTROL_LABEL : LABELS[view.phase], working);
+  // What Aloe is doing right now ("Searching Gmail...") leads the island, beside the orb that
+  // matches it, rather than sitting in a second line below.
+  const headStatus = (view.phase === "thinking" || view.phase === "transcribing") && view.status ? view.status : null;
+  setLabel(headStatus ?? (working ? CONTROL_LABEL : LABELS[view.phase]), working);
+  setOrb(voiceOrb(view.phase, view.status, view.control), view.textSize || "m", view.phase === "done" || view.phase === "error");
   flow(said, view.transcript);
   if (showReply(replyText ? view.reply.trim() : "") === "rewrote") {
     // A new reply (or none): start reading along from its top.
@@ -306,7 +336,7 @@ const render = (view: View) => {
     resetReading();
     stickToEnd = true;
   }
-  status.textContent = view.status ?? "";
+  status.textContent = headStatus ? "" : (view.status ?? "");
   error.textContent = view.error ?? "";
   if (askText.textContent !== (prompt?.text ?? "")) {
     askText.textContent = prompt?.text ?? "";
@@ -321,7 +351,7 @@ const render = (view: View) => {
     );
   }
   root.toggleAttribute("data-replied", Boolean(replyText) && view.phase !== "listening" && view.phase !== "transcribing");
-  root.toggleAttribute("data-content", Boolean(view.transcript || replyText || view.status || view.error || prompt));
+  root.toggleAttribute("data-content", Boolean(view.transcript || replyText || (!headStatus && view.status) || view.error || prompt));
   announce(
     [working ? CONTROL_LABEL : LABELS[view.phase], prompt ? [prompt.text, ...prompt.options, prompt.hint].join(". ") : replyText || view.transcript, view.error ?? ""]
       .filter(Boolean)
@@ -348,9 +378,6 @@ let level = 0;
 let levelTarget = 0;
 let frame = 0;
 let last = 0;
-
-const BARS = 5;
-const ENVELOPE = [0.55, 0.8, 1, 0.8, 0.55];
 
 const measure = () => {
   // Layout size, unrounded: the island's drop-in scale must not shrink it, and rounding down
@@ -408,65 +435,6 @@ const follow = (now: number, dt: number) => {
   body.scrollTop += Math.sign(gap) * Math.min(Math.abs(gap), Math.max(1, Math.abs(step)));
 };
 
-const sizeCanvas = () => {
-  const ratio = window.devicePixelRatio || 1;
-  const w = Math.max(1, Math.round(bars.offsetWidth * ratio));
-  const h = Math.max(1, Math.round(bars.offsetHeight * ratio));
-  if (bars.width !== w || bars.height !== h) {
-    bars.width = w;
-    bars.height = h;
-  }
-};
-
-/* Each bar's height, 0–1, for this moment. Listening follows the voice; the rest have rhythms of
-   their own, so Aloe never looks frozen while it speaks or thinks. */
-const heights = (t: number): number[] => {
-  const still = reducedMotion.matches;
-  return ENVELOPE.map((weight, i) => {
-    switch (phase) {
-      case "listening":
-        return 0.12 + level * weight * (still ? 1 : 0.75 + 0.25 * Math.sin(t * 9 + i * 1.7));
-      case "speaking": {
-        if (still) return 0.45 * weight;
-        const swell = 0.5 + 0.5 * Math.sin(t * 2.3 + 0.6) * Math.sin(t * 5.1 + i * 0.9);
-        return 0.18 + weight * (0.2 + 0.45 * swell + 0.12 * Math.sin(t * 13 + i * 2.1));
-      }
-      case "thinking":
-      case "transcribing":
-        return still ? 0.2 : 0.14 + 0.32 * Math.max(0, Math.sin(t * 4.2 - i * 0.85));
-      case "asking":
-        return 0.16 + weight * (still ? 0.12 : 0.12 + 0.08 * Math.sin(t * 2.2));
-      default:
-        return 0;
-    }
-  });
-};
-const drawn = new Array(BARS).fill(0);
-
-const draw = (t: number, dt: number) => {
-  sizeCanvas();
-  const { width, height } = bars;
-  pen.clearRect(0, 0, width, height);
-  const targets = heights(t);
-  const high = document.documentElement.dataset.contrast === "high";
-  pen.fillStyle = high ? "#ffffff" : "rgba(244, 247, 240, 0.92)";
-  const gap = width * 0.07;
-  const bar = Math.min(height * 0.16, (width * 0.62 - gap * (BARS - 1)) / BARS);
-  const span = BARS * bar + (BARS - 1) * gap;
-  let x = (width - span) / 2;
-  for (let i = 0; i < BARS; i++) {
-    // Ease toward the target so a phase change morphs the bars rather than cutting them.
-    drawn[i] += (targets[i] - drawn[i]) * (1 - Math.exp(-dt / 0.09));
-    const h = Math.max(bar, drawn[i] * height * 0.72);
-    if (drawn[i] > 0.01) {
-      pen.beginPath();
-      pen.roundRect(x, (height - h) / 2, bar, h, bar / 2);
-      pen.fill();
-    }
-    x += bar + gap;
-  }
-};
-
 const bloom = (t: number) => {
   if ("control" in root.dataset && (phase === "thinking" || phase === "transcribing")) {
     // Driving the computer breathes like the desktop-control glow.
@@ -513,7 +481,6 @@ const tick = (now: number) => {
   island.style.height = `${size.h.toFixed(1)}px`;
 
   follow(now, dt);
-  draw(t, dt);
 };
 
 const start = () => {
@@ -527,6 +494,9 @@ const stop = () => {
   cancelAnimationFrame(frame);
   frame = 0;
   levelTarget = level = 0;
+  orbHandle?.destroy();
+  orbHandle = null;
+  orbKey = "";
 };
 
 const voiceWindow = window as Window & {

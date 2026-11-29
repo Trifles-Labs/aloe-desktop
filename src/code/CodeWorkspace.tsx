@@ -16,7 +16,7 @@ import { Code2, Folder, FolderPlus, GitBranch, Loader2 } from "lucide-react";
 import { usePathname, useRouter } from "next/navigation";
 
 import ChatPageClient from "@aloe/ui/components/chat/ChatPageClient";
-import LoadingPill from "@aloe/ui/components/ui/LoadingPill";
+import LoadingScreen from "@aloe/ui/components/ui/LoadingScreen";
 import Select from "@aloe/ui/components/ui/Select";
 import { useAppState } from "@aloe/ui/contexts/AppStateContext";
 import { useAuth } from "@aloe/ui/contexts/AuthContext";
@@ -256,7 +256,7 @@ export default function CodeWorkspace({ config, pendingCount, onAddProject }: Pr
   if (isLoading || !token) {
     return (
       <main className="app-wash flex h-full items-center justify-center">
-        <LoadingPill label="Loading Aloe Code..." />
+        <LoadingScreen label="Opening Aloe Code" />
       </main>
     );
   }
