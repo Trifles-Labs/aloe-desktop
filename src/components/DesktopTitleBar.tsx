@@ -150,6 +150,14 @@ export function DesktopTitleBar() {
     };
   }, []);
 
+  // The native title is what the taskbar and Alt+Tab show.
+  useEffect(() => {
+    const page = routeTitle(pathname);
+    const title = page === "Aloe" ? "Aloe" : `${page} · Aloe`;
+    document.title = title;
+    void appWindow.setTitle(title).catch(() => {});
+  }, [pathname]);
+
   const code = isCodeRoute(pathname);
   if (!code && pathname.startsWith("/app/")) lastChatRoute = `${pathname}${window.location.search}`;
 
