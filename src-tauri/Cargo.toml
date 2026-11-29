@@ -1,6 +1,6 @@
 [package]
 name = "aloe-desktop"
-version = "1.5.13"
+version = "1.5.14"
 description = "Aloe Desktop local agent"
 authors = ["Aloe"]
 edition = "2021"
