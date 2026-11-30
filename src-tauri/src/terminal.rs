@@ -30,7 +30,6 @@ pub struct TerminalSession {
     pub output: Arc<Mutex<String>>,
     pub child: Arc<tokio::sync::Mutex<Child>>,
     pub stdin: Arc<tokio::sync::Mutex<Option<ChildStdin>>>,
-    pub process_id: Option<u32>,
     /// The conversation whose job started it, so the Aloe Code window can list a session's commands.
     pub conversation_id: Option<String>,
 }
@@ -108,6 +107,7 @@ pub async fn start_terminal_session(
 
     let mut process = build_shell_command(&command);
     process
+        .kill_on_drop(true)
         .current_dir(shell_cwd(&cwd))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -120,7 +120,6 @@ pub async fn start_terminal_session(
     }
 
     let mut child = process.spawn().map_err(|e| e.to_string())?;
-    let process_id = child.id();
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -144,7 +143,6 @@ pub async fn start_terminal_session(
         output: output.clone(),
         child,
         stdin,
-        process_id,
         conversation_id: conversation_id.clone(),
     };
 
@@ -190,7 +188,7 @@ pub async fn read_terminal_session(state: &AppState, input: Value) -> Result<Val
     };
     if status.get("state").and_then(Value::as_str) == Some("exited") {
         let mut stored = state.config.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(item) = stored.terminal_sessions.iter_mut().find(|item| item.session_id == session_id) {
+        if let Some(item) = stored.terminal_sessions.iter_mut().find(|item| item.session_id == session_id && item.status == "running") {
             item.status = "exited".to_string();
             item.exit_code = status.get("exitCode").and_then(Value::as_i64).map(|value| value as i32);
         }
@@ -243,12 +241,14 @@ pub async fn write_terminal_session(state: &AppState, input: Value) -> Result<Va
         .cloned()
         .ok_or_else(|| format!("Terminal session not found: {session_id}"))?;
 
-    let mut stdin = session.stdin.lock().await;
-    let Some(stdin) = stdin.as_mut() else {
-        return Err("Terminal session stdin is closed.".to_string());
-    };
-    stdin.write_all(text.as_bytes()).await.map_err(|e| e.to_string())?;
-    stdin.flush().await.map_err(|e| e.to_string())?;
+    tokio::time::timeout(Duration::from_secs(COMMAND_TIMEOUT_SECONDS), async {
+        let mut stdin = session.stdin.lock().await;
+        let stdin = stdin.as_mut().ok_or("Terminal session stdin is closed.")?;
+        stdin.write_all(text.as_bytes()).await.map_err(|e| e.to_string())?;
+        stdin.flush().await.map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|_| "Terminal input timed out. Some input may already have been sent.".to_string())??;
     Ok(json!({ "sessionId": session_id, "writtenBytes": text.len() }))
 }
 
@@ -258,21 +258,31 @@ pub async fn stop_terminal_session(state: &AppState, input: Value) -> Result<Val
         .terminals
         .lock()
         .expect("terminal sessions mutex")
-        .remove(&session_id)
+        .get(&session_id)
+        .cloned()
         .ok_or_else(|| format!("Terminal session not found: {session_id}"))?;
 
     let mut child = session.child.lock().await;
-    if let Some(pid) = session.process_id {
-        #[cfg(target_os = "windows")]
-        {
-            let _ = Command::new("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]).output().await;
+    if child.try_wait().map_err(|e| e.to_string())?.is_none() {
+        if let Some(pid) = child.id() {
+            #[cfg(target_os = "windows")]
+            let mut stop_tree = Command::new("taskkill");
+            #[cfg(target_os = "windows")]
+            stop_tree.args(["/PID", &pid.to_string(), "/T", "/F"]);
+            #[cfg(unix)]
+            let mut stop_tree = Command::new("kill");
+            #[cfg(unix)]
+            stop_tree.args(["-TERM", "--", &format!("-{pid}")]);
+            hide_command_window(&mut stop_tree);
+            let _ = tokio::time::timeout(Duration::from_secs(5), stop_tree.kill_on_drop(true).output()).await;
         }
-        #[cfg(unix)]
-        {
-            let _ = Command::new("kill").args(["-TERM", &format!("-{pid}")]).output().await;
+        if child.try_wait().map_err(|e| e.to_string())?.is_none() {
+            tokio::time::timeout(Duration::from_secs(5), child.kill()).await
+                .map_err(|_| "Timed out stopping the terminal session.".to_string())?
+                .map_err(|e| e.to_string())?;
         }
     }
-    let _ = child.kill().await;
+    state.terminals.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&session_id);
     {
         let mut stored = state.config.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(item) = stored.terminal_sessions.iter_mut().find(|item| item.session_id == session_id) { item.status = "stopped".to_string(); }
