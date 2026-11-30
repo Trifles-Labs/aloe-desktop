@@ -46,11 +46,14 @@ pub fn clear_agent_credentials(config: &mut AgentConfig, reason: &str) {
 
 // ── Folder sync ───────────────────────────────────────────────────────────────
 
+const SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(15);
+
 pub async fn sync_folders_with_config(client: &Client, config: &AgentConfig) -> Result<(), String> {
     let credential = config.credential.clone().ok_or("Agent is not registered.")?;
     debug_log("folders", "sync_start", format!("count={}", config.folders.len()));
     let response = client
         .put(format!("{}/api/agent/folders", config.api_url))
+        .timeout(SOCKET_IO_TIMEOUT)
         .bearer_auth(credential)
         .json(&json!({ "folders": config.folders, "scratchpadRoot": crate::scratchpad::display_root() }))
         .send()
@@ -106,7 +109,10 @@ pub async fn socket_loop(app: AppHandle) {
             }
         }
 
-        match connect_async(request).await {
+        let connected = tokio::time::timeout(SOCKET_IO_TIMEOUT, connect_async(request)).await
+            .map_err(|_| "WebSocket handshake timed out.".to_string())
+            .and_then(|result| result.map_err(|e| e.to_string()));
+        match connected {
             Ok((socket, _)) => {
                 debug_log("socket", "connected", format!("fp={fp}"));
                 set_socket_state(&app, "connected", None);
@@ -118,8 +124,7 @@ pub async fn socket_loop(app: AppHandle) {
                 reconnect_ms = 1_000;
                 run_connected_loop(&app, socket, &credential, &fp).await;
             }
-            Err(err) => {
-                let err_str = err.to_string();
+            Err(err_str) => {
                 debug_log("socket", "connect_error", format!("fp={fp} err={err_str}"));
                 set_socket_state(&app, "reconnecting", Some(err_str));
                 handle_offline_fallback(&app, &state, &config, &credential, &fp).await;
@@ -147,6 +152,20 @@ fn backoff(current_ms: u64) -> u64 {
 /// How many heartbeats between rescans of ~/.agents/skills: about every 30 seconds.
 const LOCAL_SKILL_RESCAN_TICKS: u64 = 6;
 
+async fn send_message<S>(app: &AppHandle, sink: &mut S, message: Message) -> bool
+where
+    S: SinkExt<Message> + Unpin,
+    S::Error: std::fmt::Display,
+{
+    let error = match tokio::time::timeout(SOCKET_IO_TIMEOUT, sink.send(message)).await {
+        Ok(Ok(())) => return true,
+        Ok(Err(error)) => format!("WebSocket send failed: {error}"),
+        Err(_) => "WebSocket send timed out.".to_string(),
+    };
+    set_socket_state(app, "reconnecting", Some(error));
+    false
+}
+
 async fn run_connected_loop(
     app: &AppHandle,
     socket: tokio_tungstenite::WebSocketStream<
@@ -157,15 +176,21 @@ async fn run_connected_loop(
 ) {
     let (mut write, mut read) = socket.split();
     let command_trust_mode = app.state::<AppState>().config.lock().unwrap_or_else(std::sync::PoisonError::into_inner).command_trust_mode.clone();
-    let _ = write.send(Message::Text(json!({ "type": "hello", "commandTrustMode": command_trust_mode, "checksJobStart": true }).to_string().into())).await;
+    let hello = json!({ "type": "hello", "commandTrustMode": command_trust_mode, "checksJobStart": true });
+    if !send_message(app, &mut write, Message::Text(hello.to_string().into())).await {
+        return;
+    }
     let mut heartbeat = tokio::time::interval(Duration::from_millis(SOCKET_HEARTBEAT_MS));
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // The names and descriptions of the skills in ~/.agents/skills (local_skills.rs), sent on
     // connect and again whenever a rescan finds them changed, so chats from this computer list them.
     let mut local_skill_index = crate::local_skills::index_message(&crate::local_skills::scan()).to_string();
-    let _ = write.send(Message::Text(local_skill_index.clone().into())).await;
+    if !send_message(app, &mut write, Message::Text(local_skill_index.clone().into())).await {
+        return;
+    }
     let mut ticks: u64 = 0;
-    let mut result_retry: Option<tokio::task::JoinHandle<()>> = None;
+    // Dropping the connection cancels any retry pass still working through its outbox.
+    let mut result_retry = tokio::task::JoinSet::new();
 
     // Lets code outside this loop (queue_for_approval, on the executor side) push a message onto
     // this specific live connection — e.g. syncing a newly queued local-command approval to the
@@ -182,34 +207,37 @@ async fn run_connected_loop(
                     .unwrap_or_else(std::sync::PoisonError::into_inner).credential.clone();
                 if current.as_deref() != Some(credential) {
                     debug_log("socket", "closing_after_logout", format!("fp={fp}"));
-                    let _ = write.close().await;
+                    let _ = tokio::time::timeout(Duration::from_secs(1), write.close()).await;
                     set_socket_state(app, "disconnected", Some("Logged out.".to_string()));
                     return;
                 }
-                if write.send(Message::Text(json!({ "type": "heartbeat" }).to_string().into())).await.is_err() {
-                    set_socket_state(app, "reconnecting", Some("Heartbeat failed.".to_string()));
+                if !send_message(app, &mut write, Message::Text(json!({ "type": "heartbeat" }).to_string().into())).await {
                     return;
                 }
                 ticks += 1;
-                if result_retry.as_ref().is_none_or(|task| task.is_finished()) {
+                if let Some(Err(error)) = result_retry.try_join_next() {
+                    debug_log("socket", "result_retry_error", format!("{error}"));
+                }
+                if result_retry.is_empty() {
                     let app = app.clone();
-                    result_retry = Some(tokio::spawn(async move {
+                    result_retry.spawn(async move {
                         let state = app.state::<AppState>();
                         let config = state.config.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
                         crate::executor::retry_job_results(&state, &config).await;
-                    }));
+                    });
                 }
                 if ticks % LOCAL_SKILL_RESCAN_TICKS == 0 {
                     let index = crate::local_skills::index_message(&crate::local_skills::scan()).to_string();
                     if index != local_skill_index {
                         local_skill_index = index;
-                        let _ = write.send(Message::Text(local_skill_index.clone().into())).await;
+                        if !send_message(app, &mut write, Message::Text(local_skill_index.clone().into())).await {
+                            return;
+                        }
                     }
                 }
             }
             Some(message) = outbound_rx.recv() => {
-                if write.send(message).await.is_err() {
-                    set_socket_state(app, "reconnecting", Some("Send failed.".to_string()));
+                if !send_message(app, &mut write, message).await {
                     return;
                 }
             }
@@ -260,6 +288,7 @@ async fn drain_queued_jobs(
 ) {
     if let Ok(resp) = state.client
         .get(format!("{}/api/agent/jobs", config.api_url))
+        .timeout(SOCKET_IO_TIMEOUT)
         .bearer_auth(credential)
         .send()
         .await
@@ -285,6 +314,7 @@ async fn handle_offline_fallback(
 ) {
     let heartbeat = state.client
         .post(format!("{}/api/agent/heartbeat", config.api_url))
+        .timeout(SOCKET_IO_TIMEOUT)
         .bearer_auth(credential)
         .send()
         .await;
