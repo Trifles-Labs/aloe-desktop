@@ -202,7 +202,7 @@ pub async fn snapshot(selection: bool, clipboard: bool) -> Value {
     Value::Object(out)
 }
 
-pub use platform::{battery, close, foreground, focus, open_windows, set_mute, set_volume, show, snap, start_apps_blocking, volume, Show};
+pub use platform::{close, foreground, focus, open_windows, set_mute, set_volume, show, snap, start_apps_blocking, Show};
 
 #[cfg(target_os = "windows")]
 mod platform {

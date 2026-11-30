@@ -14,9 +14,24 @@ use crate::models::AgentConfig;
 /// The person is waiting in silence while this runs; past this, just ask them again.
 const INTERPRET_TIMEOUT: Duration = Duration::from_millis(1_500);
 
+/// What a backend that doesn't name its model is assumed to use — the same default as the
+/// backend's VOICE_LIVE_MODEL. Only reached by a backend older than the field.
+const DEFAULT_LIVE_MODEL: &str = "gpt-live-transcribe";
+
+/// The realtime transcription model the backend minted the key for. The backend owns the name, so
+/// swapping voice models is its env change and this side never carries a stale copy.
+fn live_model(body: &Value) -> String {
+    body.get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .unwrap_or(DEFAULT_LIVE_MODEL)
+        .to_string()
+}
+
 pub enum LiveSession {
-    /// Straight to OpenAI's realtime socket.
-    OpenAI(String),
+    /// Straight to OpenAI's realtime socket, with the model the backend minted the key for.
+    OpenAI { key: String, model: String },
     /// Through the backend, which holds the Sarvam key.
     Relay(String),
 }
@@ -69,12 +84,12 @@ impl Backend {
     /// The key for one transcription socket: an ephemeral OpenAI key, or, when the backend uses
     /// Sarvam, a one-use ticket for the backend's own relay at `relay_url`.
     pub async fn live_session(&self) -> Result<LiveSession, String> {
-        let response = self.post("/api/voice/live-session").send().await.map_err(network)?;
+        let response = self.post("/api/voice/live-session").timeout(Duration::from_secs(15)).send().await.map_err(network)?;
         let body: Value = ok_json(response, "Couldn't start listening").await?;
         let key = body.get("key").and_then(Value::as_str).map(str::to_string).ok_or_else(|| "Couldn't start listening: no key in the reply.".to_string())?;
         Ok(match body.get("provider").and_then(Value::as_str) {
             Some("sarvam") => LiveSession::Relay(key),
-            _ => LiveSession::OpenAI(key),
+            _ => LiveSession::OpenAI { key, model: live_model(&body) },
         })
     }
 
@@ -86,7 +101,7 @@ impl Backend {
     /// One sentence of Aloe's reply as 24 kHz mono PCM16, streamed. `pace` is "slow", "normal" or
     /// "fast"; a backend that doesn't know it yet ignores it.
     pub async fn speak(&self, text: &str, pace: &str) -> Result<Response, String> {
-        let response = self.post("/api/voice/speak").json(&json!({ "text": text, "pace": pace })).send().await.map_err(network)?;
+        let response = self.post("/api/voice/speak").timeout(Duration::from_secs(60)).json(&json!({ "text": text, "pace": pace })).send().await.map_err(network)?;
         if response.status().is_success() {
             Ok(response)
         } else {
