@@ -2,13 +2,14 @@ use chrono::Utc;
 use serde_json::{json, Value};
 use std::{path::{Path, PathBuf}, process::Stdio, time::Duration};
 use tauri::{AppHandle, Emitter, Manager};
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::browser::dispatch_browser;
 use crate::code_tools::{glob_files, grep_files, write_text_file};
 use crate::computer::{capture_desktop_screenshot, dispatch_desktop_control};
-use crate::config::{add_recent, config_path, debug_log, rescan_folder_contexts, save_config, AppState, COMMAND_TIMEOUT_SECONDS, MAX_REMEMBERED_JOBS};
+use crate::config::{add_recent, config_path, debug_log, rescan_folder_contexts, save_config, AppState, COMMAND_TIMEOUT_SECONDS, MAX_REMEMBERED_JOBS, MAX_TEXT_BYTES};
 use crate::fs::{
     apply_patch, assert_granted, attach_file, create_file, create_folder, delete_file,
     delete_folder, input_string, list_files, read_file, truncate_text, update_file, update_folder,
@@ -84,16 +85,13 @@ struct SafetyCheckResponse {
 
 async fn check_command_safety(state: &tauri::State<'_, AppState>, config: &AgentConfig, job_id: &str) -> Result<SafetyCheckResponse, String> {
     let credential = config.credential.as_ref().ok_or("No credential configured.")?;
-    let response = tokio::time::timeout(
-        Duration::from_secs(SAFETY_CHECK_TIMEOUT_SECONDS),
-        state.client
-            .post(format!("{}/api/agent/jobs/{job_id}/check-command", config.api_url))
-            .bearer_auth(credential)
-            .send(),
-    )
-    .await
-    .map_err(|_| "Safety check timed out.".to_string())?
-    .map_err(|e| e.to_string())?;
+    let response = state.client
+        .post(format!("{}/api/agent/jobs/{job_id}/check-command", config.api_url))
+        .bearer_auth(credential)
+        .timeout(Duration::from_secs(SAFETY_CHECK_TIMEOUT_SECONDS))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
 
     if !response.status().is_success() {
         return Err(format!("Safety check returned HTTP {}.", response.status()));
@@ -102,6 +100,14 @@ async fn check_command_safety(state: &tauri::State<'_, AppState>, config: &Agent
 }
 
 // ── Shell command execution ───────────────────────────────────────────────────
+
+async fn command_output(mut pipe: impl AsyncRead + Unpin) -> std::io::Result<Vec<u8>> {
+    // Keep enough to detect truncation and decode the last UTF-8 character.
+    let mut prefix = Vec::new();
+    (&mut pipe).take((MAX_TEXT_BYTES + 4) as u64).read_to_end(&mut prefix).await?;
+    tokio::io::copy(&mut pipe, &mut tokio::io::sink()).await?;
+    Ok(prefix)
+}
 
 pub async fn run_command(config: AgentConfig, input: Value) -> Result<Value, String> {
     let cwd = assert_granted(&config, &input_string(&input, "cwd")?)?;
@@ -112,7 +118,12 @@ pub async fn run_command(config: AgentConfig, input: Value) -> Result<Value, Str
     process.current_dir(&cwd).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     hide_command_window(&mut process);
 
-    let output = tokio::time::timeout(Duration::from_secs(COMMAND_TIMEOUT_SECONDS), process.output()).await
+    let mut child = process.spawn().map_err(|e| e.to_string())?;
+    let stdout = child.stdout.take().ok_or("Command stdout is unavailable.")?;
+    let stderr = child.stderr.take().ok_or("Command stderr is unavailable.")?;
+    let (status, stdout, stderr) = tokio::time::timeout(Duration::from_secs(COMMAND_TIMEOUT_SECONDS), async {
+        tokio::try_join!(child.wait(), command_output(stdout), command_output(stderr))
+    }).await
     .map_err(|_| format!(
         "Command did not finish within {COMMAND_TIMEOUT_SECONDS} seconds and was stopped. Use start_terminal_session for long-running commands."
     ))?
@@ -121,9 +132,9 @@ pub async fn run_command(config: AgentConfig, input: Value) -> Result<Value, Str
     Ok(json!({
         "cwd": cwd.to_string_lossy(),
         "command": command,
-        "exitCode": output.status.code(),
-        "stdout": truncate_text(String::from_utf8_lossy(&output.stdout).to_string()),
-        "stderr": truncate_text(String::from_utf8_lossy(&output.stderr).to_string()),
+        "exitCode": status.code(),
+        "stdout": truncate_text(String::from_utf8_lossy(&stdout).to_string()),
+        "stderr": truncate_text(String::from_utf8_lossy(&stderr).to_string()),
     }))
 }
 
@@ -174,8 +185,9 @@ pub async fn retry_job_results(state: &AppState, config: &AgentConfig) {
     let Ok(mut entries) = tokio::fs::read_dir(directory).await else { return };
     while let Ok(Some(entry)) = entries.next_entry().await {
         let path = entry.path();
-        if path.extension().and_then(|value| value.to_str()) == Some("json") {
-            retry_stored_result(state, config, &path).await;
+        if path.extension().and_then(|value| value.to_str()) == Some("json")
+            && retry_stored_result(state, config, &path).await
+        {
             break;
         }
     }
@@ -459,6 +471,9 @@ fn queue_for_approval(state: &tauri::State<AppState>, app: &AppHandle, job: Agen
     };
     debug_log("job", "approval_queued", format!("job_id={} kind={}", job.id, job.kind));
 
+    // A decision can arrive as soon as either the socket or the voice prompt sees this job.
+    state.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(pending.clone());
+
     // Mirrors this into the backend's approval queue, so it shows up in the web /app/approvals
     // page alongside email/calendar/GitHub actions — not just in this device's own panel.
     // Best-effort: if the socket isn't up right now, the row simply doesn't exist remotely yet.
@@ -481,7 +496,6 @@ fn queue_for_approval(state: &tauri::State<AppState>, app: &AppHandle, job: Agen
 
     // During a voice reply the approval is read out and decided by voice (voice/prompts.rs).
     crate::voice::approval_queued(&pending);
-    state.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(pending);
     let _ = app.emit("agent://pending-approval", ());
 }
 
@@ -760,6 +774,21 @@ async fn show_notification(app: &AppHandle, input: &Value) -> Result<Value, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn command_output_drains_excess_and_preserves_the_utf8_prefix() {
+        let mut data = vec![b'x'; MAX_TEXT_BYTES - 1];
+        data.extend_from_slice("€".as_bytes());
+        data.resize(MAX_TEXT_BYTES * 4, b'y');
+        let mut pipe = data.as_slice();
+
+        let prefix = command_output(&mut pipe).await.unwrap();
+        assert!(pipe.is_empty());
+        assert!(prefix.len() <= MAX_TEXT_BYTES + 4);
+        let result = truncate_text(String::from_utf8_lossy(&prefix).into_owned());
+        assert_eq!(result["truncated"], true);
+        assert_eq!(result["content"].as_str().unwrap(), "x".repeat(MAX_TEXT_BYTES - 1));
+    }
 
     #[test]
     fn open_url_allows_web_and_contact_links() {
