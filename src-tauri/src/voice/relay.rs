@@ -15,7 +15,7 @@ use tokio_tungstenite::{
     tungstenite::{client::IntoClientRequest, http::HeaderValue, Message},
 };
 
-use super::realtime::{save_debug_wav, send, sleep_until, APPEND_SAMPLES, MIN_SAMPLES};
+use super::realtime::{save_debug_wav, send, send_frame, sleep_until, APPEND_SAMPLES, CONNECT_TIMEOUT, MIN_SAMPLES};
 use crate::config::{debug_log, VOICE_FINAL_TIMEOUT_MS};
 
 /// Same contract as `realtime::transcribe`: `on_text` gets the whole transcript each time it
@@ -24,7 +24,9 @@ pub async fn transcribe(url: &str, ticket: &str, mut audio: UnboundedReceiver<Ve
     let mut request = url.into_client_request().map_err(|e| e.to_string())?;
     let auth = HeaderValue::from_str(&format!("Bearer {ticket}")).map_err(|e| e.to_string())?;
     request.headers_mut().insert("Authorization", auth);
-    let (socket, _) = connect_async(request).await.map_err(|e| format!("Couldn't reach the transcriber: {e}"))?;
+    let (socket, _) = tokio::time::timeout(CONNECT_TIMEOUT, connect_async(request)).await
+        .map_err(|_| "Timed out connecting to the transcriber.".to_string())?
+        .map_err(|e| format!("Couldn't reach the transcriber: {e}"))?;
     let (mut sink, mut stream) = socket.split();
 
     let mut text = String::new();
@@ -53,7 +55,7 @@ pub async fn transcribe(url: &str, ticket: &str, mut audio: UnboundedReceiver<Ve
                 None => {
                     audio_open = false;
                     if total_samples < MIN_SAMPLES {
-                        let _ = sink.send(Message::Close(None)).await;
+                        let _ = tokio::time::timeout(Duration::from_secs(1), sink.send(Message::Close(None))).await;
                         return Ok(String::new());
                     }
                     if !pending.is_empty() {
@@ -66,6 +68,9 @@ pub async fn transcribe(url: &str, ticket: &str, mut audio: UnboundedReceiver<Ve
             message = stream.next() => {
                 let raw = match message {
                     Some(Ok(Message::Text(raw))) => raw,
+                    Some(Ok(Message::Close(_))) | None if audio_open => {
+                        return Err("The transcriber disconnected during recording.".to_string());
+                    }
                     Some(Ok(Message::Close(_))) | None => break,
                     Some(Ok(_)) => continue,
                     Some(Err(error)) => return Err(format!("The transcriber disconnected: {error}")),
@@ -102,7 +107,7 @@ pub async fn transcribe(url: &str, ticket: &str, mut audio: UnboundedReceiver<Ve
         }
     }
 
-    let _ = sink.send(Message::Close(None)).await;
+    let _ = tokio::time::timeout(Duration::from_secs(1), sink.send(Message::Close(None))).await;
     debug_log("voice", "transcript", format!("via=relay final={} text={text:?}", if done { "done" } else { "no_done" }));
     if cfg!(debug_assertions) {
         save_debug_wav(&sent);
@@ -116,5 +121,30 @@ where
     S::Error: std::fmt::Display,
 {
     let bytes: Vec<u8> = pending.drain(..).flat_map(i16::to_le_bytes).collect();
-    sink.send(Message::Binary(bytes.into())).await.map_err(|e| format!("The transcriber disconnected: {e}"))
+    send_frame(sink, Message::Binary(bytes.into())).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_disconnect_during_capture_does_not_submit_partial_speech() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let event = json!({ "type": "transcript", "text": "unfinished" });
+            socket.send(Message::Text(event.to_string().into())).await.unwrap();
+            socket.close(None).await.unwrap();
+        });
+        let (_microphone, audio) = tokio::sync::mpsc::unbounded_channel();
+        let mut heard = String::new();
+        let result = tokio::time::timeout(Duration::from_secs(5),
+            transcribe(&url, "test", audio, |text| heard = text.to_owned())).await.unwrap();
+        server.await.unwrap();
+        assert_eq!(heard, "unfinished");
+        assert!(result.unwrap_err().contains("disconnected"));
+    }
 }

@@ -160,8 +160,24 @@ async fn run(app: AppHandle, mut items: UnboundedReceiver<(u64, Item)>, shared: 
         let (prefs, backend) = settings(&app);
         match item {
             Item::Flush(done) => {
-                while !skipped() && player(&shared).is_some_and(|p| !p.is_idle()) {
-                    tokio::time::sleep(Duration::from_millis(30)).await;
+                if let Some(active) = player(&shared) {
+                    let mut played = active.played();
+                    let mut last_progress = tokio::time::Instant::now();
+                    while !skipped() && !active.is_idle() {
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                        let now_played = active.played();
+                        if now_played != played {
+                            played = now_played;
+                            last_progress = tokio::time::Instant::now();
+                        } else if last_progress.elapsed() >= Duration::from_secs(5) {
+                            lock(&shared.player).take();
+                            lock(&shared.said).clear();
+                            if let Some(report) = lock(&shared.on_error).as_ref() {
+                                report("Audio playback stopped responding.".to_string());
+                            }
+                            break;
+                        }
+                    }
                 }
                 // The device still holds its own last buffer after the queue empties.
                 if player(&shared).is_some() && !skipped() {
@@ -185,7 +201,6 @@ async fn run(app: AppHandle, mut items: UnboundedReceiver<(u64, Item)>, shared: 
                     let response = match backend.speak(&part, &prefs.pace).await {
                         Ok(response) => {
                             latency::mark("speak_headers");
-                            failing = false;
                             response
                         }
                         Err(error) => {
@@ -208,11 +223,19 @@ async fn run(app: AppHandle, mut items: UnboundedReceiver<(u64, Item)>, shared: 
                     lock(&shared.said).push_back(Said { text: part.clone(), start, end: start, complete: false });
                     let mut decoder = Pcm16Decoder::default();
                     let mut body = response.bytes_stream();
-                    while let Some(Ok(chunk)) = body.next().await {
+                    let mut body_error = None;
+                    while let Some(chunk) = body.next().await {
                         if skipped() {
                             player.clear();
                             break;
                         }
+                        let chunk = match chunk {
+                            Ok(chunk) => chunk,
+                            Err(error) => {
+                                body_error = Some(format!("Lost the speech audio stream: {error}"));
+                                break;
+                            }
+                        };
                         samples.clear();
                         decoder.push(&chunk, &mut samples);
                         player.push(&samples);
@@ -225,6 +248,17 @@ async fn run(app: AppHandle, mut items: UnboundedReceiver<(u64, Item)>, shared: 
                         said.end = player.pushed();
                         said.complete = true;
                     }
+                    if let Some(error) = body_error {
+                        debug_log("voice", "speak_error", &error);
+                        if !failing {
+                            if let Some(report) = lock(&shared.on_error).as_ref() {
+                                report(error);
+                            }
+                        }
+                        failing = true;
+                        break;
+                    }
+                    failing = false;
                 }
             }
             Item::Say { .. } => {}

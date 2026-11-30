@@ -278,8 +278,8 @@ async fn handle(app: &AppHandle, speaker: &Speaker, session: &mut Session, comma
             }
             Command::Expect { .. } => {}
             Command::ListenNow(generation) => {
-                if let Some((expected, answer)) = session.expecting.take() {
-                    if expected == generation && session.listening.is_none() {
+                if session.listening.is_none() {
+                    if let Some((_, answer)) = session.expecting.take_if(|(expected, _)| *expected == generation) {
                         session.listening = listen(&app, speaker, generation, Purpose::Answer(answer), true).await;
                     }
                 }
@@ -594,7 +594,7 @@ fn finish(app: &AppHandle, speaker: &Speaker, session: &mut Session, listening: 
                             text
                         }
                         Ok(Err(error)) => return fail(&app, &speaker, generation, error),
-                        Err(_) => return,
+                        Err(error) => return fail(&app, &speaker, generation, format!("Transcription stopped unexpectedly: {error}")),
                     };
                     if said.trim().is_empty() {
                         if follow_up {

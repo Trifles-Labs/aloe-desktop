@@ -25,6 +25,9 @@ use super::{
 };
 use crate::config::{debug_log, VOICE_FINAL_TIMEOUT_MS};
 
+pub(super) const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const SEND_TIMEOUT: Duration = Duration::from_secs(10);
+
 const REALTIME_URL: &str = "wss://api.openai.com/v1/realtime?intent=transcription";
 /// Audio is sent in ~100 ms appends rather than one per device callback.
 pub(super) const APPEND_SAMPLES: usize = VOICE_RATE as usize / 10;
@@ -36,20 +39,24 @@ pub(super) const MIN_SAMPLES: usize = VOICE_RATE as usize / 10;
 /// Goes to OpenAI directly, or through the backend's Sarvam relay when the backend says so.
 pub async fn transcribe(backend: &Backend, audio: UnboundedReceiver<Vec<i16>>, on_text: impl FnMut(&str)) -> Result<String, String> {
     match backend.live_session().await? {
-        LiveSession::OpenAI(key) => transcribe_openai(&key, audio, on_text).await,
+        LiveSession::OpenAI { key, model } => transcribe_openai(&key, &model, audio, on_text).await,
         LiveSession::Relay(ticket) => relay::transcribe(&backend.relay_url(), &ticket, audio, on_text).await,
     }
 }
 
-async fn transcribe_openai(key: &str, mut audio: UnboundedReceiver<Vec<i16>>, mut on_text: impl FnMut(&str)) -> Result<String, String> {
+async fn transcribe_openai(key: &str, model: &str, mut audio: UnboundedReceiver<Vec<i16>>, mut on_text: impl FnMut(&str)) -> Result<String, String> {
     let mut request = REALTIME_URL.into_client_request().map_err(|e| e.to_string())?;
     let auth = HeaderValue::from_str(&format!("Bearer {key}")).map_err(|e| e.to_string())?;
     request.headers_mut().insert("Authorization", auth);
-    let (socket, _) = connect_async(request).await.map_err(|e| format!("Couldn't reach the transcriber: {e}"))?;
+    let (socket, _) = tokio::time::timeout(CONNECT_TIMEOUT, connect_async(request)).await
+        .map_err(|_| "Timed out connecting to the transcriber.".to_string())?
+        .map_err(|e| format!("Couldn't reach the transcriber: {e}"))?;
     let (mut sink, mut stream) = socket.split();
 
     // The session was configured when the key was minted; this repeats it so the socket's settings
-    // never depend on how the backend minted it.
+    // never depend on how the backend minted it. The model is the one the backend named in the
+    // live-session reply (VOICE_LIVE_MODEL there), so swapping voice models is their env change and
+    // this side never carries a stale name.
     let session = json!({
         "type": "session.update",
         "session": {
@@ -58,7 +65,7 @@ async fn transcribe_openai(key: &str, mut audio: UnboundedReceiver<Vec<i16>>, mu
                 "format": { "type": "audio/pcm", "rate": VOICE_RATE },
                 "noise_reduction": { "type": "near_field" },
                 "transcription": {
-                    "model": "gpt-live-transcribe",
+                    "model": model,
                     // English only: left to guess, a mumble came back as Chinese and Vietnamese.
                     "language": "en",
                     "prompt": "Someone talking to Aloe, their AI assistant on their computer, asking it a question or to do something.",
@@ -107,6 +114,9 @@ async fn transcribe_openai(key: &str, mut audio: UnboundedReceiver<Vec<i16>>, mu
             message = stream.next() => {
                 let text = match message {
                     Some(Ok(Message::Text(text))) => text,
+                    Some(Ok(Message::Close(_))) | None if audio_open => {
+                        return Err("The transcriber disconnected during recording.".to_string());
+                    }
                     Some(Ok(Message::Close(_))) | None => break,
                     Some(Ok(_)) => continue,
                     Some(Err(error)) => return Err(format!("The transcriber disconnected: {error}")),
@@ -143,7 +153,7 @@ async fn transcribe_openai(key: &str, mut audio: UnboundedReceiver<Vec<i16>>, mu
         }
     }
 
-    let _ = sink.send(Message::Close(None)).await;
+    let _ = tokio::time::timeout(Duration::from_secs(1), sink.send(Message::Close(None))).await;
     let text = transcript.text();
     debug_log("voice", "transcript", format!("final={} text={text:?}", if committed.is_some() { "committed" } else { "no_commit_ack" }));
     if cfg!(debug_assertions) {
@@ -190,7 +200,17 @@ where
     S: SinkExt<Message> + Unpin,
     S::Error: std::fmt::Display,
 {
-    sink.send(Message::Text(event.to_string().into())).await.map_err(|e| format!("The transcriber disconnected: {e}"))
+    send_frame(sink, Message::Text(event.to_string().into())).await
+}
+
+pub(super) async fn send_frame<S>(sink: &mut S, message: Message) -> Result<(), String>
+where
+    S: SinkExt<Message> + Unpin,
+    S::Error: std::fmt::Display,
+{
+    tokio::time::timeout(SEND_TIMEOUT, sink.send(message)).await
+        .map_err(|_| "Timed out sending to the transcriber.".to_string())?
+        .map_err(|e| format!("The transcriber disconnected: {e}"))
 }
 
 async fn append<S>(sink: &mut S, pending: &mut Vec<i16>) -> Result<(), String>

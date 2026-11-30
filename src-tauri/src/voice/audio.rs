@@ -25,6 +25,7 @@ use crate::config::{debug_log, VOICE_END_SILENCE_MS, VOICE_MAX_SECONDS, VOICE_NO
 
 /// The one rate the transcriber accepts and the speech endpoint returns.
 pub const VOICE_RATE: u32 = 24_000;
+const DEVICE_START_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Linear-interpolation resampler for a continuous mono stream fed in chunks. Speech has little
 /// above 8 kHz, so this is all the quality the transcriber (and a voice) needs.
@@ -294,10 +295,14 @@ impl Capture {
                 })
                 .map_err(|e| e.to_string())?
         };
-        match ready_rx.recv() {
+        match ready_rx.recv_timeout(DEVICE_START_TIMEOUT) {
             Ok(Ok(())) => Ok(Capture { stop, thread: Some(thread), level, stats, started: Instant::now() }),
             Ok(Err(error)) => Err(error),
-            Err(_) => Err("The microphone stopped before it started.".to_string()),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                stop.store(true, Ordering::SeqCst);
+                Err("Timed out opening the microphone.".to_string())
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err("The microphone stopped before it started.".to_string()),
         }
     }
 
@@ -461,7 +466,7 @@ impl Player {
                 })
                 .map_err(|e| e.to_string())?
         };
-        match ready_rx.recv() {
+        match ready_rx.recv_timeout(DEVICE_START_TIMEOUT) {
             Ok(Ok(rate)) => Ok(Player {
                 queue,
                 resampler: Mutex::new(Resampler::new(VOICE_RATE, rate)),
@@ -472,7 +477,11 @@ impl Player {
                 thread: Some(thread),
             }),
             Ok(Err(error)) => Err(error),
-            Err(_) => Err("The speaker stopped before it started.".to_string()),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                stop.store(true, Ordering::SeqCst);
+                Err("Timed out opening the speaker.".to_string())
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err("The speaker stopped before it started.".to_string()),
         }
     }
 

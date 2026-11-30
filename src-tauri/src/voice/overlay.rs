@@ -411,8 +411,10 @@ pub async fn own_capture(app: &AppHandle) -> OwnCapture {
         });
         CAPTURE_SETTLE.saturating_sub(since.elapsed())
     };
+    // Cancellation during the settle delay must release this capture's reference too.
+    let capture = OwnCapture(app.clone());
     if !wait.is_zero() {
         tokio::time::sleep(wait).await;
     }
-    OwnCapture(app.clone())
+    capture
 }
