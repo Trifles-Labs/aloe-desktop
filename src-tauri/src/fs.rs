@@ -2,6 +2,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use serde_json::{json, Value};
 use std::{
     fs,
+    io::{BufRead, BufReader, Read},
     path::{Component, Path, PathBuf},
     process::Stdio,
 };
@@ -155,12 +156,34 @@ pub fn list_files(config: &AgentConfig, input: &Value) -> Result<Value, String> 
 
 pub fn read_file(config: &AgentConfig, input: &Value) -> Result<Value, String> {
     let path = assert_granted(config, &input_string(input, "path")?)?;
-    let content = fs::read_to_string(&path).map_err(|e| e.to_string())?;
-    let lines: Vec<&str> = content.lines().collect();
-    let start = input.get("startLine").and_then(Value::as_u64).unwrap_or(1).max(1) as usize;
-    let end = input.get("endLine").and_then(Value::as_u64).unwrap_or(lines.len() as u64).max(start as u64) as usize;
-    let selected = lines.iter().skip(start - 1).take(end - start + 1).copied().collect::<Vec<_>>().join("\n");
-    Ok(json!({ "path": path.to_string_lossy(), "file": truncate_text(selected), "startLine": start, "endLine": end.min(lines.len()), "totalLines": lines.len() }))
+    let file = fs::File::open(&path).map_err(|e| e.to_string())?;
+    let mut reader = BufReader::new(file);
+    let start = input.get("startLine").and_then(Value::as_u64).unwrap_or(1).max(1);
+    let end = input.get("endLine").and_then(Value::as_u64).unwrap_or(u64::MAX).max(start);
+    let mut total = 0u64;
+    let mut selected = String::new();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if reader.read_line(&mut line).map_err(|e| e.to_string())? == 0 {
+            break;
+        }
+        total += 1;
+        if !(start..=end).contains(&total) || selected.len() > MAX_TEXT_BYTES {
+            continue;
+        }
+        if total > start {
+            selected.push('\n');
+        }
+        let line = match line.strip_suffix('\n') {
+            Some(line) => line.strip_suffix('\r').unwrap_or(line),
+            None => &line,
+        };
+        // Keep a full character beyond the cap so truncate_text can flag omitted content.
+        let remaining = MAX_TEXT_BYTES + 4 - selected.len();
+        selected.push_str(&line[..floor_char_boundary(line, remaining)]);
+    }
+    Ok(json!({ "path": path.to_string_lossy(), "file": truncate_text(selected), "startLine": start, "endLine": end.min(total), "totalLines": total }))
 }
 
 fn mime_type_from_path(path: &Path) -> &'static str {
@@ -203,7 +226,13 @@ pub fn attach_file(config: &AgentConfig, input: &Value) -> Result<Value, String>
             size, MAX_ATTACH_BYTES
         ));
     }
-    let bytes = fs::read(&path).map_err(|e| e.to_string())?;
+    let file = fs::File::open(&path).map_err(|e| e.to_string())?;
+    let mut bytes = Vec::with_capacity(size as usize);
+    file.take(MAX_ATTACH_BYTES + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    let size = bytes.len() as u64;
+    if size > MAX_ATTACH_BYTES {
+        return Err(format!("File grew beyond the attachment limit of {MAX_ATTACH_BYTES} bytes."));
+    }
     let mime_type = mime_type_from_path(&path);
     let base64 = BASE64.encode(&bytes);
     Ok(json!({
@@ -438,17 +467,26 @@ async fn run_git_apply(root: &Path, patch: &str, extra: &[&str]) -> Result<(bool
     args.extend_from_slice(extra);
     let mut child = Command::new("git")
         .args(&args)
+        .kill_on_drop(true)
         .current_dir(root)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| e.to_string())?;
-    if let Some(mut stdin) = child.stdin.take() {
+    let mut stdin = child.stdin.take().ok_or("Git patch input is unavailable.")?;
+    let write_patch = async move {
         use tokio::io::AsyncWriteExt;
-        stdin.write_all(patch.as_bytes()).await.map_err(|e| e.to_string())?;
+        stdin.write_all(patch.as_bytes()).await
+    };
+    let (written, output) = tokio::time::timeout(
+        std::time::Duration::from_secs(crate::config::COMMAND_TIMEOUT_SECONDS),
+        async { tokio::join!(write_patch, child.wait_with_output()) },
+    ).await.map_err(|_| "Git apply timed out. Check the working tree before retrying.".to_string())?;
+    let output = output.map_err(|e| e.to_string())?;
+    if output.status.success() {
+        written.map_err(|e| e.to_string())?;
     }
-    let output = child.wait_with_output().await.map_err(|e| e.to_string())?;
     Ok((output.status.success(), String::from_utf8_lossy(&output.stderr).trim().to_string()))
 }
 
@@ -514,6 +552,19 @@ mod tests {
             folders: vec![GrantedFolder { path: dir.to_string_lossy().to_string(), label: None, indexed_at: None, context: None, context_updated_at: None }],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn reading_a_range_preserves_blank_lines_and_counts_past_truncation() {
+        let dir = temp_project("read_range");
+        let file = dir.join("log.txt");
+        let config = config_granting(&dir);
+        fs::write(&file, format!("before\r\n\r\n{}€\r\nafter\n", "a".repeat(MAX_TEXT_BYTES - 2))).unwrap();
+        let result = read_file(&config, &json!({ "path": file, "startLine": 2, "endLine": 3 })).unwrap();
+        assert_eq!(result["totalLines"], 4);
+        assert_eq!(result["endLine"], 3);
+        assert_eq!(result["file"]["truncated"], true);
+        assert_eq!(result["file"]["content"], format!("\n{}", "a".repeat(MAX_TEXT_BYTES - 2)));
     }
 
     #[test]
