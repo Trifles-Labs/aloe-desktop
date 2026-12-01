@@ -12,6 +12,7 @@ import { UpdateModal } from "./components/UpdateModal";
 import { VoiceIntroLauncher } from "./components/VoiceIntro";
 import { ThemeProvider } from "next-themes";
 import Providers from "@aloe/ui/providers";
+import AppErrorBoundary from "@aloe/ui/components/AppErrorBoundary";
 import AppLayout from "@aloe/ui/pages/AppLayout";
 import ChatSurfaceLayout from "@aloe/ui/pages/ChatSurfaceLayout";
 import ConversationsPage from "@aloe/ui/pages/ConversationsPage";
@@ -397,7 +398,10 @@ createRoot(document.getElementById("root")!).render(
         setting, including the title bar and setup screen that sit outside the
         web app's own Providers. */}
     <MotionConfig reducedMotion="user">
-      <App />
+      {/* The shell around the app's own screens: a crash here must not leave a blank window. */}
+      <AppErrorBoundary label="Aloe">
+        <App />
+      </AppErrorBoundary>
     </MotionConfig>
   </React.StrictMode>,
 );
