@@ -62,6 +62,10 @@ jobs:
             subject="$(git log -1 --pretty=format:'%s' "${sha}")"
             if git show --name-only --pretty=format: "${sha}" | grep -v '^$' \
               | grep -qvE '^(\.github/|package\.json$|bun\.lock$|src-tauri/Cargo\.(toml|lock)$|src-tauri/tauri\.conf\.json$)'; then
+              # Users read these lines in the update modal, so drop the conventional-commit
+              # prefix ("fix(voice): ") and capitalise what is left.
+              subject="${subject#*: }"
+              subject="$(printf '%s' "${subject}" | cut -c1 | tr '[:lower:]' '[:upper:]')$(printf '%s' "${subject}" | cut -c2-)"
               body="${body}- ${subject}"$'\n'
             fi
           done <<< "$(git rev-list --no-merges "${range}")"
