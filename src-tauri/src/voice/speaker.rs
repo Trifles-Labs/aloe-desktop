@@ -10,7 +10,7 @@
 use std::{
     collections::VecDeque,
     sync::{
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     time::Duration,
@@ -38,6 +38,8 @@ const IDLE_CLOSE: Duration = Duration::from_secs(5);
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(50);
 /// A rough speaking pace, for guessing a sentence's length while its audio is still arriving.
 const SECONDS_PER_CHAR: f64 = 0.065;
+/// Below this (about 16/32768) a block of live voice is the digital silence Live streams while idle.
+const LIVE_SILENCE: f32 = 1.0 / 2048.0;
 
 /// A piece of text queued on the player, and where its audio sits in the player's samples.
 struct Said {
@@ -71,6 +73,10 @@ struct Shared {
     said: Mutex<VecDeque<Said>>,
     /// Shown once per failure streak, not per sentence.
     on_error: Mutex<Option<Box<dyn Fn(String) + Send + Sync>>>,
+    /// Where the last voiced audio from conversation mode's live voice ends, in the player's samples.
+    live_end: AtomicU64,
+    /// A conversation is open: the audio device is not let go while it is quiet.
+    keep_open: AtomicBool,
 }
 
 impl Speaker {
@@ -83,6 +89,8 @@ impl Speaker {
             player: Mutex::new(None),
             said: Mutex::new(VecDeque::new()),
             on_error: Mutex::new(None),
+            live_end: AtomicU64::new(0),
+            keep_open: AtomicBool::new(false),
         });
         tauri::async_runtime::spawn(run(app.clone(), receiver, shared.clone()));
         tauri::async_runtime::spawn(follow(app.clone(), shared.clone()));
@@ -128,6 +136,43 @@ impl Speaker {
         lock(&self.shared.said).clear();
     }
 
+    /// Plays 24 kHz samples from conversation mode's live voice, which arrive from the backend
+    /// rather than `/speak`. Live streams digital silence for as long as it has nothing to say, so
+    /// silence is only played while speech is still queued (a pause inside a sentence); otherwise it
+    /// is dropped, and the player goes quiet, idle and truly silent between turns.
+    pub async fn play_live(&self, samples: &[f32]) {
+        let voiced = samples.iter().any(|sample| sample.abs() > LIVE_SILENCE);
+        let Some(player) = ensure_player(&self.shared).await else { return };
+        let pending = player.played() < self.shared.live_end.load(Ordering::SeqCst);
+        if !voiced && !pending {
+            return;
+        }
+        player.push(samples);
+        if voiced {
+            self.shared.live_end.store(player.pushed(), Ordering::SeqCst);
+        }
+    }
+
+    /// Live's voice is coming out of the speakers, or is queued to: the sound a microphone can pick up.
+    pub fn live_speaking(&self) -> bool {
+        let live_end = self.shared.live_end.load(Ordering::SeqCst);
+        self.shared.player.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().is_some_and(|p| p.played() < live_end)
+    }
+
+    /// Keeps the audio device open while a conversation lasts, instead of letting it go after a few
+    /// quiet seconds: reopening it mid-sentence would clip the start of the next thing Aloe says.
+    pub fn keep_open(&self, keep: bool) {
+        self.shared.keep_open.store(keep, Ordering::SeqCst);
+    }
+
+    /// Silences what is playing right now, and nothing that is queued: for being interrupted.
+    pub fn cut_audio(&self) {
+        if let Some(player) = self.shared.player.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref() {
+            player.clear();
+        }
+        lock(&self.shared.said).clear();
+    }
+
     /// Talking, or about to.
     pub fn is_busy(&self) -> bool {
         let playing = self.shared.player.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().is_some_and(|p| !p.is_idle());
@@ -147,9 +192,9 @@ async fn run(app: AppHandle, mut items: UnboundedReceiver<(u64, Item)>, shared: 
             Ok(Some(next)) => next,
             Ok(None) => return,
             Err(_) => {
-                // Nothing to say for a while: let the audio device go.
+                // Nothing to say for a while: let the audio device go, unless a conversation is open.
                 let mut player = shared.player.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                if player.as_ref().is_some_and(|p| p.is_idle()) {
+                if !shared.keep_open.load(Ordering::SeqCst) && player.as_ref().is_some_and(|p| p.is_idle()) {
                     *player = None;
                 }
                 continue;
@@ -330,6 +375,7 @@ async fn ensure_player(shared: &Arc<Shared>) -> Option<Arc<Player>> {
             let started = Arc::new(started);
             // Positions on the old player mean nothing on the new one.
             lock(&shared.said).clear();
+            shared.live_end.store(0, Ordering::SeqCst);
             *shared.player.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(started.clone());
             Some(started)
         }

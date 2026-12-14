@@ -73,6 +73,10 @@ pub struct View {
     pub high_contrast: bool,
     /// Aloe is using the computer (overlay.rs), shown in the island while voice is up.
     pub control: bool,
+    /// Conversation mode (duplex.rs): the island is just the orb, with no glow, label or text, and
+    /// stays up until the conversation ends. The page shows the full island anyway while there is
+    /// something to read or answer (a question, an approval, an error).
+    pub compact: bool,
 }
 
 /// The island's rectangle, in logical pixels relative to the stage.

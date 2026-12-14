@@ -36,6 +36,13 @@ pub enum LiveSession {
     Relay(String),
 }
 
+/// What the backend hands out for one conversation-mode session.
+pub struct DuplexTicket {
+    pub key: String,
+    pub max_seconds: u64,
+    pub idle_seconds: u64,
+}
+
 #[derive(Clone)]
 pub struct Backend {
     client: Client,
@@ -96,6 +103,21 @@ impl Backend {
     /// The backend's push-to-talk relay socket, on the same host as the API.
     pub fn relay_url(&self) -> String {
         relay_url_for(&self.api_url)
+    }
+
+    /// A one-use ticket for a conversation-mode session (experimental), and how long it may run.
+    /// The backend checks the plan's minutes, its budget and the credit limits before it mints one.
+    pub async fn duplex_session(&self) -> Result<DuplexTicket, String> {
+        let response = self.post("/api/voice/duplex-session").timeout(Duration::from_secs(15)).send().await.map_err(network)?;
+        let body: Value = ok_json(response, "Couldn't start the conversation").await?;
+        let key = body.get("key").and_then(Value::as_str).map(str::to_string).ok_or_else(|| "Couldn't start the conversation: no key in the reply.".to_string())?;
+        let seconds = |name: &str, fallback: u64| body.get(name).and_then(Value::as_u64).filter(|n| *n > 0).unwrap_or(fallback);
+        Ok(DuplexTicket { key, max_seconds: seconds("maxSeconds", 600), idle_seconds: seconds("idleSeconds", 25) })
+    }
+
+    /// The backend's conversation-mode socket, on the same host as the API.
+    pub fn duplex_url(&self) -> String {
+        socket_url_for(&self.api_url, "/api/voice/duplex")
     }
 
     /// One sentence of Aloe's reply as 24 kHz mono PCM16, streamed. `pace` is "slow", "normal" or
@@ -177,24 +199,34 @@ impl Backend {
     }
 }
 
-/// `https://api…` → `wss://api…/api/voice/live`; plain http (local dev) gets plain ws.
-fn relay_url_for(api_url: &str) -> String {
+/// `https://api…` + `/api/voice/live` → `wss://api…/api/voice/live`; plain http (local dev) gets plain ws.
+fn socket_url_for(api_url: &str, path: &str) -> String {
     let socket_base = match api_url.split_once("://") {
         Some(("https", rest)) => format!("wss://{rest}"),
         Some((_, rest)) => format!("ws://{rest}"),
         None => format!("ws://{api_url}"),
     };
-    format!("{socket_base}/api/voice/live")
+    format!("{socket_base}{path}")
+}
+
+fn relay_url_for(api_url: &str) -> String {
+    socket_url_for(api_url, "/api/voice/live")
 }
 
 #[cfg(test)]
 mod tests {
-    use super::relay_url_for;
+    use super::{relay_url_for, socket_url_for};
 
     #[test]
     fn relay_url_follows_the_api_scheme() {
         assert_eq!(relay_url_for("https://api.aloe.example"), "wss://api.aloe.example/api/voice/live");
         assert_eq!(relay_url_for("http://localhost:3000"), "ws://localhost:3000/api/voice/live");
+    }
+
+    #[test]
+    fn the_conversation_socket_sits_beside_the_relay() {
+        assert_eq!(socket_url_for("https://api.aloe.example", "/api/voice/duplex"), "wss://api.aloe.example/api/voice/duplex");
+        assert_eq!(socket_url_for("http://localhost:8080", "/api/voice/duplex"), "ws://localhost:8080/api/voice/duplex");
     }
 }
 

@@ -109,6 +109,13 @@ pub struct VoicePrefs {
     pub share_selection: bool,
     /// Send what is on the clipboard too. Off unless the user turns it on: passwords get copied.
     pub share_clipboard: bool,
+    /// Experimental: a quick tap opens a spoken conversation (a full-duplex gpt-live session that
+    /// Aloe's backend relays) instead of one push-to-talk question. Off by default; it bills per open
+    /// minute and the audio passes through Aloe's servers (voice/duplex.rs).
+    pub conversation_mode: bool,
+    /// Conversation mode is being heard on headphones, so Aloe can be interrupted while it talks.
+    /// Off, the microphone is muted while Aloe speaks, so it can't hear itself on the speakers.
+    pub conversation_headphones: bool,
 }
 
 impl Default for VoicePrefs {
@@ -125,6 +132,8 @@ impl Default for VoicePrefs {
             linger: "long".to_string(),
             share_selection: true,
             share_clipboard: false,
+            conversation_mode: false,
+            conversation_headphones: false,
         }
     }
 }

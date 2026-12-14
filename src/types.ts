@@ -54,6 +54,10 @@ export type VoicePrefs = {
   linger: "short" | "long" | "until_dismissed";
   shareSelection: boolean;
   shareClipboard: boolean;
+  /** Experimental: a tap opens a spoken conversation (a relayed gpt-live session) instead of one question. */
+  conversationMode: boolean;
+  /** Conversation mode on headphones, so Aloe can be interrupted while it talks. */
+  conversationHeadphones: boolean;
 };
 
 export const DEFAULT_VOICE_PREFS: VoicePrefs = {
@@ -68,6 +72,8 @@ export const DEFAULT_VOICE_PREFS: VoicePrefs = {
   linger: "long",
   shareSelection: true,
   shareClipboard: false,
+  conversationMode: false,
+  conversationHeadphones: false,
 };
 
 export type PendingApproval = {

@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { ClipboardList, Contrast, Gauge, Hand, MessageCircleQuestion, Mic, PlayCircle, ShieldAlert, TextSelect, Timer, Type, Volume2, Waves } from "lucide-react";
+import { ClipboardList, Contrast, Gauge, Hand, Headphones, MessageCircleQuestion, MessagesSquare, Mic, PlayCircle, ShieldAlert, TextSelect, Timer, Type, Volume2, Waves } from "lucide-react";
 import { REPLAY_VOICE_INTRO } from "./VoiceIntro";
 
 import Switch from "@aloe/ui/components/ui/Switch";
@@ -107,6 +107,18 @@ export function VoicePanel({ config, setConfig }: Props) {
         title="Answer without a key"
         detail="When Aloe asks you something, it listens for your answer straight away."
         control={<Switch checked={prefs.followUps} disabled={off} label="Answer without a key" onChange={(on) => setPref("followUps", on)} />}
+      />
+      <ControlRow
+        icon={MessagesSquare}
+        title="Conversation mode (experimental)"
+        detail="Tap the keys once and just talk: only a small orb shows at the top of the screen, and Aloe keeps listening until you tap the keys again, press Esc, or tell it to go away. Your voice goes through Aloe's servers while the orb is up, and it uses your plan's conversation minutes. Hold the keys any time for normal push-to-talk."
+        control={<Switch checked={prefs.conversationMode} disabled={off} label="Conversation mode" onChange={(on) => setPref("conversationMode", on)} />}
+      />
+      <ControlRow
+        icon={Headphones}
+        title="I'm using headphones"
+        detail="Lets you interrupt Aloe in conversation mode. On speakers, your microphone is switched off while Aloe talks so it doesn't hear itself."
+        control={<Switch checked={prefs.conversationHeadphones} disabled={off || !prefs.conversationMode} label="I'm using headphones" onChange={(on) => setPref("conversationHeadphones", on)} />}
       />
       <ControlRow
         icon={TextSelect}

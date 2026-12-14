@@ -25,6 +25,8 @@ type View = {
   textSize: string;
   highContrast: boolean;
   control: boolean;
+  /* Conversation mode: just the orb, until there is something to read or answer. */
+  compact: boolean;
 };
 type Rect = { x: number; y: number; width: number; height: number };
 
@@ -256,8 +258,9 @@ const TEXT_SCALE: Record<string, number> = { s: 0.9, m: 1, l: 1.25, xl: 1.55 };
 const ORB_PX = 24;
 let orbKey = "";
 let orbHandle: ReturnType<typeof mountOrb> | null = null;
-const setOrb = (next: OrbSpec, textSize: string, held: boolean) => {
-  const size = Math.round(ORB_PX * (TEXT_SCALE[textSize] ?? 1));
+const COMPACT_ORB = 1.35;
+const setOrb = (next: OrbSpec, textSize: string, held: boolean, compact: boolean) => {
+  const size = Math.round(ORB_PX * (TEXT_SCALE[textSize] ?? 1) * (compact ? COMPACT_ORB : 1));
   const key = `${next.state}/${next.variant ?? ""}/${size}`;
   if (key !== orbKey) {
     orbKey = key;
@@ -321,12 +324,21 @@ const render = (view: View) => {
 
   const replyText = plain(view.reply);
   const prompt = view.phase === "asking" ? view.prompt : null;
+  // A conversation is only the orb. A question, an approval or an error still needs reading, so it
+  // opens the full island for as long as it is there, and the orb goes back when it has been dealt with.
+  const quiet = view.compact && !prompt && view.phase !== "error";
+  // While Aloe's backend is working (searching, calling tools, using the computer) the orb opens
+  // into a slim island that says what it is doing, then folds back down to the orb.
+  const slim = quiet && (view.phase === "thinking" || view.phase === "transcribing");
+  const compact = quiet && !slim;
+  root.toggleAttribute("data-compact", compact);
+  root.toggleAttribute("data-slim", slim);
   const working = view.control && (view.phase === "thinking" || view.phase === "transcribing");
   // What Aloe is doing right now ("Searching Gmail...") leads the island, beside the orb that
   // matches it, rather than sitting in a second line below.
   const headStatus = (view.phase === "thinking" || view.phase === "transcribing") && view.status ? view.status : null;
   setLabel(headStatus ?? (working ? CONTROL_LABEL : LABELS[view.phase]), working);
-  setOrb(voiceOrb(view.phase, view.status, view.control), view.textSize || "m", view.phase === "done" || view.phase === "error");
+  setOrb(voiceOrb(view.phase, view.status, view.control), view.textSize || "m", view.phase === "done" || view.phase === "error", compact);
   flow(said, view.transcript);
   if (showReply(replyText ? view.reply.trim() : "") === "rewrote") {
     // A new reply (or none): start reading along from its top.
@@ -351,7 +363,9 @@ const render = (view: View) => {
     );
   }
   root.toggleAttribute("data-replied", Boolean(replyText) && view.phase !== "listening" && view.phase !== "transcribing");
-  root.toggleAttribute("data-content", Boolean(view.transcript || replyText || (!headStatus && view.status) || view.error || prompt));
+  root.toggleAttribute("data-content", !quiet && Boolean(view.transcript || replyText || (!headStatus && view.status) || view.error || prompt));
+  // A conversation is spoken to the person: reading its transcript out as well would talk over it.
+  if (quiet) return;
   announce(
     [working ? CONTROL_LABEL : LABELS[view.phase], prompt ? [prompt.text, ...prompt.options, prompt.hint].join(". ") : replyText || view.transcript, view.error ?? ""]
       .filter(Boolean)

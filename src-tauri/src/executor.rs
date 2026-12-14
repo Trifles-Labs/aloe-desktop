@@ -664,6 +664,8 @@ async fn run_tool(
         "draw_on_screen"         => crate::voice::drawing::apply(app, &job.input).await,
         // Timers, clocks and notes kept on the screen (voice/widgets.rs).
         "screen_widgets"         => crate::voice::widgets::apply(app, &job.input).await,
+        // Aloe closing a spoken conversation when the person says they are done (voice/duplex.rs).
+        "end_voice_conversation" => crate::voice::end_conversation(),
         // Deprecated (see browser.rs): kept for backends that still dispatch browser_ jobs.
         // Self-contained (its own Chrome process and CDP connection), so it needs neither config
         // nor AppState.

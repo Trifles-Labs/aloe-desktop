@@ -1,0 +1,678 @@
+//! Experimental conversation mode: one spoken conversation instead of one push-to-talk question.
+//!
+//! A tap opens a full-duplex gpt-live session that the backend relays (lib/voice/live_duplex.ts):
+//! the microphone streams up continuously and Live's voice streams back into the speaker, with
+//! live transcripts for the overlay. Live handles turn-taking and being interrupted. It does not do
+//! the work. When it needs help it says so (`delegation`), and that request goes through the same
+//! chat turn as push-to-talk: the same conversation, screenshot, desk snapshot, local tools and
+//! prompts (mod.rs `reply`). What the turn answers is handed back for Live to say.
+//!
+//! Where it differs from push-to-talk, on purpose:
+//! - Approvals and questions are still read by the local speaker and answered by hand
+//!   (mod.rs `ask`): Live paraphrases what it is given, and a yes must be to the exact words. Live
+//!   hears nothing while one is open (`PROMPTING`).
+//! - Without headphones the microphone is replaced by silence while Aloe is speaking (and a moment
+//!   after), because there is no echo cancellation: Live would hear itself. That costs interrupting
+//!   it; headphones (Settings › Voice) turn it back on.
+//! - It bills for every open minute, so the backend closes it after a quiet spell, and a tap, Esc
+//!   or a push-to-talk hold ends it at once.
+//!
+//! Wire protocol: see lib/voice/live_duplex.ts. Audio is 24 kHz s16le mono both ways.
+
+use std::{
+    fmt::Display,
+    sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex},
+    time::Duration,
+};
+
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use tauri::{async_runtime::JoinHandle, AppHandle};
+use tokio::{
+    sync::{
+        mpsc::{unbounded_channel, UnboundedSender},
+        oneshot,
+    },
+    time::Instant,
+};
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{client::IntoClientRequest, http::HeaderValue, Message},
+};
+
+use super::{
+    audio::{read_level, Capture, Earcon, Pcm16Decoder},
+    backend::Backend,
+    overlay::{self, Phase, View},
+    realtime::{APPEND_SAMPLES, CONNECT_TIMEOUT},
+    speaker::Speaker,
+    Command, GENERATION, PROMPTING,
+};
+use crate::config::debug_log;
+
+const SEND_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long after the last spoken word a request waits for its transcript to stop growing.
+const SETTLE: Duration = Duration::from_millis(350);
+/// A request is never held longer than this for its transcript.
+const SETTLE_MAX: Duration = Duration::from_millis(1_500);
+/// Live's own speaker audio keeps arriving at the microphone for a moment after the last sample.
+const ECHO_TAIL: Duration = Duration::from_millis(500);
+
+/// A conversation is open. Read by the end_voice_conversation job, which runs on another task.
+static OPEN: AtomicBool = AtomicBool::new(false);
+/// Aloe asked to close the conversation (it was told to go away): done once its goodbye has been said.
+static END_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// Marks a conversation open for as long as it lives, even if its task is aborted.
+struct Open;
+
+impl Open {
+    fn new() -> Open {
+        OPEN.store(true, Ordering::SeqCst);
+        END_REQUESTED.store(false, Ordering::SeqCst);
+        Open
+    }
+}
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        OPEN.store(false, Ordering::SeqCst);
+        END_REQUESTED.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Asks the open conversation to close after the current answer has been spoken. False if none is open.
+pub(super) fn request_end() -> bool {
+    if !OPEN.load(Ordering::SeqCst) {
+        return false;
+    }
+    END_REQUESTED.store(true, Ordering::SeqCst);
+    true
+}
+
+/// A running conversation, owned by the session in mod.rs.
+pub(super) struct Handle {
+    stop: Option<oneshot::Sender<()>>,
+    task: JoinHandle<()>,
+    speaker: Speaker,
+}
+
+impl Handle {
+    /// Asks the session to hang up and tidy away. It is aborted outright if it hasn't within a few seconds.
+    pub(super) fn stop(mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        let (task, speaker) = (self.task, self.speaker);
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            task.abort();
+            // An aborted session never reaches its own tidying.
+            speaker.keep_open(false);
+        });
+    }
+}
+
+pub(super) fn start(app: &AppHandle, speaker: &Speaker, generation: u64, backend: Backend) -> Handle {
+    let (stop_tx, stop_rx) = oneshot::channel();
+    let task = tauri::async_runtime::spawn(run(app.clone(), speaker.clone(), generation, backend, stop_rx));
+    Handle { stop: Some(stop_tx), task, speaker: speaker.clone() }
+}
+
+async fn run(app: AppHandle, speaker: Speaker, generation: u64, backend: Backend, stop: oneshot::Receiver<()>) {
+    if let Err(message) = conversation(&app, &speaker, generation, &backend, stop).await {
+        speaker.keep_open(false);
+        super::fail(&app, &speaker, generation, message);
+    }
+    super::send(Command::DuplexEnded(generation));
+}
+
+/// A request for help from Live, waiting for what was said to finish arriving.
+struct Waiting {
+    id: String,
+    since: Instant,
+    /// Taken when the request came, like push-to-talk takes them when listening begins.
+    screen: Option<JoinHandle<Option<Vec<u8>>>>,
+    desk: Option<JoinHandle<Value>>,
+}
+
+/// The chat turn working on a request.
+struct Running {
+    id: String,
+    task: JoinHandle<()>,
+    finished: Arc<AtomicBool>,
+    conversation: Arc<Mutex<Option<String>>>,
+}
+
+struct Done {
+    id: String,
+    outcome: Result<(String, bool), String>,
+}
+
+/// Drops a turn that is no longer wanted, and stops it on the backend so the next one isn't refused as busy.
+fn cancel(turn: Running, backend: &Backend) {
+    turn.task.abort();
+    if turn.finished.load(Ordering::SeqCst) {
+        return;
+    }
+    let conversation = turn.conversation.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    if let Some(conversation) = conversation {
+        let backend = backend.clone();
+        tauri::async_runtime::spawn(async move { backend.stop_turn(&conversation).await });
+    }
+}
+
+async fn conversation(app: &AppHandle, speaker: &Speaker, generation: u64, backend: &Backend, mut stop: oneshot::Receiver<()>) -> Result<(), String> {
+    super::place_overlay(app).await;
+    let ticket = backend.duplex_session().await?;
+    if generation != GENERATION.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    let prefs = super::prefs(app);
+    let headphones = prefs.conversation_headphones;
+    let _open = Open::new();
+
+    speaker.tone(Earcon::Listening);
+    let (chunks, mut audio) = unbounded_channel::<Vec<i16>>();
+    let capture = tauri::async_runtime::spawn_blocking(move || Capture::start(chunks, None))
+        .await
+        .map_err(|e| e.to_string())??;
+    super::update(app, generation, |view| {
+        *view = View { phase: Phase::Listening, status: Some("Connecting…".to_string()), compact: true, ..View::default() };
+    });
+    let meter = {
+        let (app, level) = (app.clone(), capture.meter());
+        tauri::async_runtime::spawn(async move {
+            loop {
+                overlay::level(&app, read_level(&level));
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+    };
+
+    let mut request = backend.duplex_url().into_client_request().map_err(|e| e.to_string())?;
+    request.headers_mut().insert("Authorization", HeaderValue::from_str(&format!("Bearer {}", ticket.key)).map_err(|e| e.to_string())?);
+    let connected = tokio::time::timeout(CONNECT_TIMEOUT, connect_async(request)).await;
+    // Live streams digital silence while it has nothing to say; play_live drops it, and the device
+    // stays open between turns so the next sentence isn't clipped by it reopening.
+    speaker.keep_open(true);
+    let (socket, _) = match connected {
+        Ok(Ok(socket)) => socket,
+        Ok(Err(error)) => {
+            meter.abort();
+            return Err(format!("Couldn't start the conversation: {error}"));
+        }
+        Err(_) => {
+            meter.abort();
+            return Err("Timed out starting the conversation.".to_string());
+        }
+    };
+    let (mut sink, mut stream) = socket.split();
+    debug_log("voice", "duplex_open", format!("max={}s idle={}s headphones={headphones}", ticket.max_seconds, ticket.idle_seconds));
+
+    let mut decoder = Pcm16Decoder::default();
+    let mut samples: Vec<f32> = Vec::new();
+    let mut pending: Vec<i16> = Vec::with_capacity(APPEND_SAMPLES * 2);
+    // What they have said this turn, and what Live has said back. A new utterance after Live spoke starts both over.
+    let mut heard = String::new();
+    let mut assistant = String::new();
+    let mut heard_closed = false;
+    // Just the sentence being said now (a pause of UTTERANCE_GAP starts a new one), for "go away".
+    let mut utterance = String::new();
+    let mut last_user_delta = Instant::now();
+    // The panel shows the chat turn's own text once there is one, rather than Live's paraphrase of it.
+    let mut chat_shown = false;
+    let mut echo_until = Instant::now();
+    let mut muted_for_prompt = false;
+    let mut waiting: Option<Waiting> = None;
+    let mut current: Option<Running> = None;
+    let (done_tx, mut done_rx) = unbounded_channel::<Done>();
+    let mut closed_reason: Option<String> = None;
+    // Aloe asked to close the conversation: when, whether its goodbye has started, and since when it has been quiet.
+    let mut ending: Option<(Instant, bool, Option<Instant>)> = None;
+    let mut ticker = tokio::time::interval(Duration::from_millis(100));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    let result: Result<(), String> = loop {
+        tokio::select! {
+            biased;
+            _ = &mut stop => break Ok(()),
+            chunk = audio.recv() => {
+                let Some(chunk) = chunk else { break Err("The microphone stopped.".to_string()) };
+                let prompting = PROMPTING.load(Ordering::SeqCst) > 0;
+                if speaker.live_speaking() {
+                    echo_until = Instant::now() + ECHO_TAIL;
+                }
+                if prompting {
+                    // Whatever is said now answers the prompt; Live hears nothing of it.
+                    pending.clear();
+                    continue;
+                }
+                if !headphones && Instant::now() < echo_until {
+                    // Silence of the same length keeps Live's clock running without letting it hear itself.
+                    pending.extend(std::iter::repeat(0i16).take(chunk.len()));
+                } else {
+                    pending.extend(chunk);
+                }
+                if pending.len() >= APPEND_SAMPLES {
+                    let bytes: Vec<u8> = pending.drain(..).flat_map(i16::to_le_bytes).collect();
+                    if let Err(error) = put_frame(&mut sink, Message::Binary(bytes.into())).await {
+                        break Err(error);
+                    }
+                }
+            },
+            message = stream.next() => {
+                let raw = match message {
+                    Some(Ok(Message::Text(raw))) => raw,
+                    Some(Ok(Message::Binary(bytes))) => {
+                        samples.clear();
+                        decoder.push(&bytes, &mut samples);
+                        speaker.play_live(&samples).await;
+                        continue;
+                    }
+                    Some(Ok(Message::Close(_))) | None => break Ok(()),
+                    Some(Ok(_)) => continue,
+                    Some(Err(error)) => break Err(format!("The conversation disconnected: {error}")),
+                };
+                let Ok(event) = serde_json::from_str::<Value>(raw.as_str()) else { continue };
+                let delta = event.get("delta").and_then(Value::as_str).unwrap_or_default().to_string();
+                match event.get("type").and_then(Value::as_str).unwrap_or_default() {
+                    "ready" => {
+                        super::update(app, generation, |view| view.status = Some("Listening".to_string()));
+                    }
+                    "user_transcript" => {
+                        if delta.is_empty() {
+                            continue;
+                        }
+                        let now = Instant::now();
+                        let gap = now.duration_since(last_user_delta);
+                        // A new thought after a quiet spell, with nothing being worked on, starts the request
+                        // over. Live saying "mm-hm" in the middle of a sentence must not: that used to drop
+                        // everything said before it, and the backend got "is this" for "what is this".
+                        if gap > STALE_REQUEST && waiting.is_none() && current.is_none() {
+                            heard.clear();
+                        }
+                        if gap > UTTERANCE_GAP {
+                            utterance.clear();
+                        }
+                        let fresh = heard_closed;
+                        if fresh {
+                            debug_log("voice", "duplex_exchange", format!("they said {heard:?}; Live said {assistant:?}"));
+                            assistant.clear();
+                            heard_closed = false;
+                            chat_shown = false;
+                        }
+                        heard.push_str(&delta);
+                        utterance.push_str(&delta);
+                        last_user_delta = now;
+                        if headphones && speaker.live_speaking() {
+                            // Talking over Aloe: it stops, as a person would.
+                            speaker.cut_audio();
+                        }
+                        let said = heard.clone();
+                        super::update(app, generation, |view| {
+                            view.phase = Phase::Listening;
+                            view.transcript = said;
+                            view.status = None;
+                            if fresh {
+                                view.reply.clear();
+                            }
+                        });
+                    }
+                    "assistant_transcript" => {
+                        if delta.is_empty() {
+                            continue;
+                        }
+                        heard_closed = true;
+                        assistant.push_str(&delta);
+                        // While the backend is working, Live's "one moment" isn't the answer to show.
+                        if !chat_shown && waiting.is_none() && current.is_none() {
+                            let spoken = assistant.clone();
+                            super::update(app, generation, |view| {
+                                view.phase = Phase::Speaking;
+                                view.reply = spoken;
+                                view.status = None;
+                            });
+                        }
+                    }
+                    "delegation" => {
+                        let id = event.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+                        if id.is_empty() {
+                            continue;
+                        }
+                        debug_log("voice", "duplex_delegation", format!("id={id} heard so far={heard:?}"));
+                        // A newer request replaces whatever was being worked on, as speaking over Aloe does in push-to-talk.
+                        if let Some(old) = current.take() {
+                            let old_id = old.id.clone();
+                            cancel(old, backend);
+                            let _ = put(&mut sink, json!({ "type": "delegation_done", "delegationId": old_id })).await;
+                        }
+                        if let Some(old) = waiting.take() {
+                            abort_waiting(old);
+                        }
+                        let screen = Some({
+                            let app = app.clone();
+                            tauri::async_runtime::spawn(async move { super::capture_screen(&app).await })
+                        });
+                        let desk = Some(tauri::async_runtime::spawn(crate::desk::snapshot(prefs.share_selection, prefs.share_clipboard)));
+                        waiting = Some(Waiting { id, since: Instant::now(), screen, desk });
+                        super::update(app, generation, |view| {
+                            view.phase = Phase::Thinking;
+                            view.status = Some("Working on it…".to_string());
+                        });
+                    }
+                    "warning" => {
+                        debug_log("voice", "duplex_warning", event.get("message").and_then(Value::as_str).unwrap_or_default());
+                    }
+                    "state" => {
+                        debug_log("voice", "duplex_state", event.get("state").and_then(Value::as_str).unwrap_or_default());
+                    }
+                    "closed" => {
+                        closed_reason = Some(event.get("reason").and_then(Value::as_str).unwrap_or("closed").to_string());
+                        break Ok(());
+                    }
+                    "error" => {
+                        let message = event.get("message").and_then(Value::as_str).unwrap_or("The conversation failed.");
+                        break Err(message.to_string());
+                    }
+                    _ => {}
+                }
+            },
+            Some(done) = done_rx.recv() => {
+                if !current.as_ref().is_some_and(|turn| turn.id == done.id) {
+                    // Answer to a request that has since been replaced.
+                    continue;
+                }
+                current = None;
+                let (text, _asked) = match done.outcome {
+                    Ok(answer) => answer,
+                    Err(error) => {
+                        debug_log("voice", "duplex_turn_error", &error);
+                        (format!("I couldn't do that. {error}"), false)
+                    }
+                };
+                chat_shown = true;
+                if END_REQUESTED.swap(false, Ordering::SeqCst) && ending.is_none() {
+                    ending = Some((Instant::now(), false, None));
+                }
+                debug_log("voice", "duplex_answer", format!("id={} commentary={text:?}", done.id));
+                super::update(app, generation, |view| {
+                    view.phase = Phase::Listening;
+                    view.status = None;
+                });
+                if let Err(error) = put(&mut sink, json!({ "type": "commentary", "delegationId": done.id, "text": text })).await {
+                    break Err(error);
+                }
+            },
+            _ = ticker.tick() => {
+                let prompting = PROMPTING.load(Ordering::SeqCst) > 0;
+                // "Go away", once they have finished saying it (so "go away from this file…" isn't cut short).
+                if !utterance.is_empty() && Instant::now() >= last_user_delta + DISMISS_SETTLE && is_dismissal(&utterance) {
+                    closed_reason = Some("dismissed".to_string());
+                    break Ok(());
+                }
+                // Aloe was told to go away: let its goodbye be said, then close. Not forever if Live never speaks.
+                if let Some((since, spoke, quiet_since)) = ending.as_mut() {
+                    let now = Instant::now();
+                    if speaker.live_speaking() {
+                        *spoke = true;
+                        *quiet_since = None;
+                    } else if quiet_since.is_none() {
+                        *quiet_since = Some(now);
+                    }
+                    let goodbye_done = *spoke && quiet_since.is_some_and(|quiet| now >= quiet + GOODBYE_TAIL);
+                    if goodbye_done || now >= *since + GOODBYE_MAX {
+                        closed_reason = Some("dismissed".to_string());
+                        break Ok(());
+                    }
+                }
+                // The orb shows what is happening now: working, Aloe talking, or just listening. The chat
+                // turn sets phases of its own as its text streams in; this is what is true to the ear.
+                if !prompting {
+                    let wanted = if waiting.is_some() || current.is_some() {
+                        Phase::Thinking
+                    } else if speaker.live_speaking() {
+                        Phase::Speaking
+                    } else {
+                        Phase::Listening
+                    };
+                    if overlay::current().phase != wanted {
+                        super::update(app, generation, |view| {
+                            view.phase = wanted;
+                            if wanted != Phase::Thinking {
+                                view.status = None;
+                            }
+                        });
+                    }
+                }
+                if prompting != muted_for_prompt {
+                    muted_for_prompt = prompting;
+                    if let Err(error) = put(&mut sink, json!({ "type": "mute", "on": prompting })).await {
+                        break Err(error);
+                    }
+                }
+                let ready = waiting.as_ref().is_some_and(|request| {
+                    let now = Instant::now();
+                    now >= request.since + Duration::from_millis(250) && (now >= last_user_delta + SETTLE || now >= request.since + SETTLE_MAX)
+                });
+                if !ready {
+                    continue;
+                }
+                let request = waiting.take().expect("checked above");
+                // Taken whole: the next request starts from what is said after this one.
+                let said = std::mem::take(&mut heard).trim().to_string();
+                debug_log("voice", "duplex_turn", format!("id={} request={said:?}", request.id));
+                if said.is_empty() {
+                    abort_waiting_handles(request.screen, request.desk);
+                    let text = "I didn't catch what they asked. Ask them to say it again.";
+                    if let Err(error) = put(&mut sink, json!({ "type": "commentary", "delegationId": request.id, "text": text })).await {
+                        break Err(error);
+                    }
+                    continue;
+                }
+                super::update(app, generation, |view| {
+                    view.phase = Phase::Thinking;
+                    view.transcript = said.clone();
+                });
+                let finished = Arc::new(AtomicBool::new(false));
+                let conversation = Arc::new(Mutex::new(None));
+                let task = tauri::async_runtime::spawn(run_turn(TurnArgs {
+                    app: app.clone(),
+                    speaker: speaker.clone(),
+                    generation,
+                    backend: backend.clone(),
+                    said,
+                    screen: request.screen,
+                    desk: request.desk,
+                    finished: finished.clone(),
+                    conversation: conversation.clone(),
+                    id: request.id.clone(),
+                    done: done_tx.clone(),
+                }));
+                current = Some(Running { id: request.id, task, finished, conversation });
+            },
+        }
+    };
+
+    // Tidy away, whichever way it ended.
+    speaker.keep_open(false);
+    meter.abort();
+    capture.stop();
+    if let Some(turn) = current.take() {
+        cancel(turn, backend);
+    }
+    if let Some(request) = waiting.take() {
+        abort_waiting(request);
+    }
+    let _ = put(&mut sink, json!({ "type": "end" })).await;
+    let _ = tokio::time::timeout(Duration::from_secs(1), sink.send(Message::Close(None))).await;
+    super::overlay::level(app, 0.0);
+    debug_log("voice", "duplex_close", format!("reason={closed_reason:?} result={result:?}"));
+
+    result?;
+    // It ended on its own (told to go away, quiet for too long, or out of time). Someone who tapped
+    // or pressed Esc is gone from here: their generation has moved on, and this does nothing.
+    if generation == GENERATION.load(Ordering::SeqCst) {
+        // Whatever Live was still saying stops with the orb.
+        speaker.cut_audio();
+        match closed_reason.as_deref() {
+            Some("limit") => speaker.say_always("That's all the conversation time for now. Tap to start again."),
+            _ => speaker.tone(Earcon::Stopped),
+        }
+    }
+    // The orb goes away; there is nothing to read once a conversation is over.
+    super::update(app, generation, |view| *view = View::default());
+    Ok(())
+}
+
+/// How long Aloe must have been quiet after its goodbye before the conversation closes.
+const GOODBYE_TAIL: Duration = Duration::from_millis(900);
+/// The longest a requested close waits for a goodbye that never comes.
+const GOODBYE_MAX: Duration = Duration::from_secs(10);
+/// How long after their last word a request to go away is acted on.
+const DISMISS_SETTLE: Duration = Duration::from_millis(700);
+/// Words said this long after the last are a new sentence, for telling whether it was only "go away".
+const UTTERANCE_GAP: Duration = Duration::from_millis(1_500);
+/// A request left untouched this long, with nothing being worked on, is small talk, not the start of one.
+const STALE_REQUEST: Duration = Duration::from_secs(8);
+
+/// Words around a request to dismiss Aloe that don't change what it means.
+const DISMISS_FILLER: &[&str] = &["ok", "okay", "alright", "so", "please", "now", "aloe", "hey", "thanks", "thank", "you"];
+
+/// What they said was only a request for Aloe to go away: "go away", "that's all", "goodbye", "stop
+/// listening", with or without "okay", "please", "thanks". Anything longer is a request about
+/// something else that happens to start the same way.
+fn is_dismissal(said: &str) -> bool {
+    const PHRASES: &[&str] = &[
+        "go away", "goodbye", "good bye", "bye", "bye bye", "thats all", "that is all", "that will be all", "stop listening",
+        "dismiss", "dismiss yourself", "end conversation", "end the conversation", "stop the conversation", "go to sleep",
+        "you can go", "you can go away", "you can leave", "we are done", "were done", "go away now",
+    ];
+    let text: String = said.to_lowercase().chars().filter(|c| c.is_alphanumeric() || c.is_whitespace()).collect();
+    // "Thank you" is one filler word: left as two, its "you" would pass for the start of "you can go".
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ").replace("thank you", "thanks");
+    let mut words: Vec<&str> = text.split_whitespace().collect();
+    // "Thank you" / "thanks" on either side; "you" is only filler there, so "you can go" keeps its own.
+    while words.first().is_some_and(|w| DISMISS_FILLER.contains(w) && *w != "you") {
+        words.remove(0);
+    }
+    while words.last().is_some_and(|w| DISMISS_FILLER.contains(w)) && words.len() > 1 {
+        words.pop();
+    }
+    let core = words.join(" ");
+    PHRASES.contains(&core.as_str())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_dismissal;
+
+    #[test]
+    fn going_away_is_understood_with_its_usual_padding() {
+        for said in ["Go away.", "okay, go away", "That's all, thanks.", "Goodbye!", "ok bye", "stop listening please", "Aloe, go away now", "that's all thank you", "You can go now.", "Okay, thank you, you can go away", "you can go away"] {
+            assert!(is_dismissal(said), "{said}");
+        }
+    }
+
+    #[test]
+    fn a_request_about_something_else_is_not_a_dismissal() {
+        for said in ["go away from this file and open the other one", "close the window", "what's the time", "that's all the files in the folder", "", "say goodbye to Sam for me"] {
+            assert!(!is_dismissal(said), "{said}");
+        }
+    }
+}
+
+fn abort_waiting(request: Waiting) {
+    abort_waiting_handles(request.screen, request.desk);
+}
+
+fn abort_waiting_handles(screen: Option<JoinHandle<Option<Vec<u8>>>>, desk: Option<JoinHandle<Value>>) {
+    if let Some(screen) = screen {
+        screen.abort();
+    }
+    if let Some(desk) = desk {
+        desk.abort();
+    }
+}
+
+struct TurnArgs {
+    app: AppHandle,
+    speaker: Speaker,
+    generation: u64,
+    backend: Backend,
+    said: String,
+    screen: Option<JoinHandle<Option<Vec<u8>>>>,
+    desk: Option<JoinHandle<Value>>,
+    finished: Arc<AtomicBool>,
+    conversation: Arc<Mutex<Option<String>>>,
+    id: String,
+    done: UnboundedSender<Done>,
+}
+
+
+async fn run_turn(args: TurnArgs) {
+    let TurnArgs { app, speaker, generation, backend, said, screen, desk, finished, conversation, id, done } = args;
+    let outcome = turn(&app, &speaker, generation, &backend, &said, screen, desk, &finished, &conversation).await;
+    finished.store(true, Ordering::SeqCst);
+    let _ = done.send(Done { id, outcome });
+}
+
+/// One request through the chat engine, as a spoken push-to-talk turn would run it, minus the
+/// speaker. Returns what Live should say about it, and whether the answer ended by asking something.
+#[allow(clippy::too_many_arguments)]
+async fn turn(
+    app: &AppHandle,
+    speaker: &Speaker,
+    generation: u64,
+    backend: &Backend,
+    said: &str,
+    screen: Option<JoinHandle<Option<Vec<u8>>>>,
+    desk: Option<JoinHandle<Value>>,
+    finished: &Arc<AtomicBool>,
+    conversation: &Arc<Mutex<Option<String>>>,
+) -> Result<(String, bool), String> {
+    let conversation_id = super::voice_conversation(app)?;
+    *conversation.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(conversation_id.clone());
+
+    // The screen as it was when Live asked for help, if it came in time; the turn is worth having without it.
+    let attachment_ids = match super::screen_bytes(screen).await {
+        Some(bytes) => match tokio::time::timeout(Duration::from_secs(5), backend.upload_attachment(bytes, "screen.jpg", "image/jpeg")).await {
+            Ok(Ok(id)) => vec![id],
+            Ok(Err(error)) => {
+                debug_log("voice", "screenshot_upload", error);
+                Vec::new()
+            }
+            Err(_) => {
+                debug_log("voice", "screenshot_upload", "timed out");
+                Vec::new()
+            }
+        },
+        None => Vec::new(),
+    };
+    let desk = super::desk_snapshot(desk).await;
+
+    let sentences = Arc::new(Mutex::new(Vec::<String>::new()));
+    let asked = super::reply(app, speaker, generation, backend, &conversation_id, said, &attachment_ids, desk.as_ref(), finished, Some(&sentences)).await?;
+    let text = sentences.lock().unwrap_or_else(std::sync::PoisonError::into_inner).join(" ");
+    // A turn that only did something (and said nothing speakable) still owes them a word.
+    Ok((if text.trim().is_empty() { "Done.".to_string() } else { text }, asked))
+}
+
+async fn put<S>(sink: &mut S, event: Value) -> Result<(), String>
+where
+    S: SinkExt<Message> + Unpin,
+    S::Error: Display,
+{
+    put_frame(sink, Message::Text(event.to_string().into())).await
+}
+
+async fn put_frame<S>(sink: &mut S, message: Message) -> Result<(), String>
+where
+    S: SinkExt<Message> + Unpin,
+    S::Error: Display,
+{
+    tokio::time::timeout(SEND_TIMEOUT, sink.send(message))
+        .await
+        .map_err(|_| "Timed out talking to Aloe's servers.".to_string())?
+        .map_err(|e| format!("The conversation disconnected: {e}"))
+}

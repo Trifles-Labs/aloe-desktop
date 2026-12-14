@@ -17,6 +17,10 @@
 //! 5. Aloe can draw over the screen while it answers (drawing.rs): highlights, circles, arrows
 //!    and labels, which stay until the next thing said, Esc or the ✕.
 //!
+//! Experimental conversation mode (duplex.rs) replaces steps 1–3 for a whole conversation: a tap
+//! opens one full-duplex session that listens and talks continuously, and each thing it asks the
+//! backend for runs through the same chat turn, tools and prompts below.
+//!
 //! Earcons mark each step for someone who can't see the glow. One session at a time: talking
 //! again interrupts whatever Aloe is saying or doing, except while it is waiting for an answer,
 //! when talking *is* the answer. Every async piece belongs to a generation, and a piece from an
@@ -25,6 +29,7 @@
 pub mod audio;
 mod backend;
 pub mod drawing;
+mod duplex;
 mod latency;
 pub mod hotkey;
 pub mod overlay;
@@ -37,7 +42,7 @@ mod speech;
 
 use std::{
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex, OnceLock,
     },
     time::Duration,
@@ -77,6 +82,27 @@ enum Command {
     ListenNow(u64),
     /// The reply ended by asking something: listen for the reply hands-free.
     FollowUp(u64),
+    /// The conversation-mode session of this generation is over (the backend closed it, or it failed).
+    DuplexEnded(u64),
+}
+
+/// How many prompts (questions, approvals) are being read out and answered right now. Conversation
+/// mode stops hearing the microphone while any is, so the answer goes to the prompt and not to Live.
+static PROMPTING: AtomicUsize = AtomicUsize::new(0);
+
+struct Prompting;
+
+impl Prompting {
+    fn enter() -> Prompting {
+        PROMPTING.fetch_add(1, Ordering::SeqCst);
+        Prompting
+    }
+}
+
+impl Drop for Prompting {
+    fn drop(&mut self) {
+        PROMPTING.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 static COMMANDS: OnceLock<UnboundedSender<Command>> = OnceLock::new();
@@ -114,6 +140,16 @@ pub fn start(app: &AppHandle) {
         }
     });
     tauri::async_runtime::spawn(run(app.clone(), receiver));
+}
+
+/// Aloe's own request to close the conversation (the end_voice_conversation tool): the person said
+/// they are done. It hangs up after whatever Aloe is saying has been said, not mid-goodbye.
+pub fn end_conversation() -> Result<Value, String> {
+    if duplex::request_end() {
+        Ok(serde_json::json!({ "ending": true, "note": "The conversation closes once your goodbye has been said." }))
+    } else {
+        Ok(serde_json::json!({ "ending": false, "note": "There is no open conversation to close; this was push-to-talk. Just answer." }))
+    }
 }
 
 /// Ends whatever voice is doing and hides the overlay.
@@ -177,6 +213,8 @@ struct Session {
     replying: Option<Replying>,
     /// A prompt is being read out and the next thing said answers it.
     expecting: Option<(u64, oneshot::Sender<String>)>,
+    /// An open conversation-mode session (experimental), with the generation it belongs to.
+    duplex: Option<(u64, duplex::Handle)>,
 }
 
 fn voice_on(app: &AppHandle) -> bool {
@@ -223,7 +261,8 @@ async fn handle(app: &AppHandle, speaker: &Speaker, session: &mut Session, comma
                 }
             }
             Command::Hotkey(HotkeyEvent::Tap) => {
-                let tap_to_talk = prefs(&app).tap_to_talk;
+                let prefs = prefs(&app);
+                let tap_to_talk = prefs.tap_to_talk;
                 if let Some((generation, answer)) = session.expecting.take() {
                     speaker.mute();
                     session.listening = listen(&app, speaker, generation, Purpose::Answer(answer), true).await;
@@ -234,8 +273,23 @@ async fn handle(app: &AppHandle, speaker: &Speaker, session: &mut Session, comma
                     } else {
                         session.listening = Some(listening);
                     }
+                } else if session.duplex.is_some() {
+                    // With nothing being answered by hand, a tap ends the conversation.
+                    new_generation(session, speaker);
+                    speaker.tone(Earcon::Stopped);
+                    overlay::show(&app, View::default());
                 } else if speaker.is_busy() {
                     speaker.mute();
+                } else if prefs.conversation_mode && voice_on(&app) {
+                    // Experimental: a tap opens a conversation instead of one question.
+                    let generation = new_generation(session, speaker);
+                    match backend_for(&app) {
+                        Some(backend) => session.duplex = Some((generation, duplex::start(&app, speaker, generation, backend))),
+                        None => {
+                            place_overlay(&app).await;
+                            fail(&app, speaker, generation, "Sign in to Aloe Desktop to talk to Aloe.".to_string());
+                        }
+                    }
                 } else if tap_to_talk && voice_on(&app) {
                     let generation = new_generation(session, speaker);
                     session.listening = listen(&app, speaker, generation, Purpose::Chat { follow_up: false }, true).await;
@@ -291,6 +345,11 @@ async fn handle(app: &AppHandle, speaker: &Speaker, session: &mut Session, comma
                     session.listening = listen(&app, speaker, generation, Purpose::Chat { follow_up: true }, true).await;
                 }
             }
+            Command::DuplexEnded(generation) => {
+                if session.duplex.as_ref().is_some_and(|(g, _)| *g == generation) {
+                    session.duplex = None;
+                }
+            }
             Command::Hotkey(HotkeyEvent::Escape) => {
                 // The first Esc closes the answer; with nothing else up, Esc clears the marks.
                 if overlay::current().phase != Phase::Idle || speaker.is_busy() {
@@ -317,6 +376,10 @@ fn new_generation(session: &mut Session, speaker: &Speaker) -> u64 {
     speaker.mute();
     // Dropping the sender ends a prompt waiting for an answer, which then declines it.
     session.expecting = None;
+    if let Some((_, duplex)) = session.duplex.take() {
+        // It hangs up, stops the chat turn it was running and is gone within a moment.
+        duplex.stop();
+    }
     if let Some(listening) = session.listening.take() {
         discard(listening);
     }
@@ -632,7 +695,7 @@ fn finish(app: &AppHandle, speaker: &Speaker, session: &mut Session, listening: 
                     };
                     latency::mark("screenshot_ready");
                     let desk = desk_snapshot(desk).await;
-                    match reply(&app, &speaker, generation, &backend, &conversation_id, &said, &attachment_ids, desk.as_ref(), &finished).await {
+                    match reply(&app, &speaker, generation, &backend, &conversation_id, &said, &attachment_ids, desk.as_ref(), &finished, None).await {
                         Ok(asked) => {
                             update(&app, generation, |view| {
                                 view.phase = Phase::Done;
@@ -774,8 +837,11 @@ impl Drop for PromptRoute {
 
 /// Streams Aloe's answer into the overlay and out of the speaker, stopping for prompts along the
 /// way. Returns once everything has been said, with whether the reply ended by asking something.
+///
+/// With `capture` (conversation mode) the sentences are collected there instead of spoken, for the
+/// live voice to say: it is the same turn, text and prompts, minus the local speaker.
 #[allow(clippy::too_many_arguments)]
-async fn reply(app: &AppHandle, speaker: &Speaker, generation: u64, backend: &Backend, conversation_id: &str, message: &str, attachment_ids: &[String], desk: Option<&Value>, finished: &Arc<AtomicBool>) -> Result<bool, String> {
+async fn reply(app: &AppHandle, speaker: &Speaker, generation: u64, backend: &Backend, conversation_id: &str, message: &str, attachment_ids: &[String], desk: Option<&Value>, finished: &Arc<AtomicBool>, capture: Option<&Arc<Mutex<Vec<String>>>>) -> Result<bool, String> {
     latency::mark("chat_sent");
     let response = backend.chat(conversation_id, message, attachment_ids, desk).await?;
     latency::mark("chat_headers");
@@ -788,7 +854,10 @@ async fn reply(app: &AppHandle, speaker: &Speaker, generation: u64, backend: &Ba
     let mut deferred: Vec<Prompt> = Vec::new();
     let say = |sentence: String| {
         LAST_REPLY.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(sentence.clone());
-        speaker.say(sentence);
+        match capture {
+            Some(sink) => sink.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(sentence),
+            None => speaker.say(sentence),
+        }
     };
     // Sentences are spoken as they complete, so Aloe starts talking while the rest streams in.
     // Each waits SPEECH_HOLD first: text that is followed straight away by a tool call or a
@@ -852,12 +921,18 @@ async fn reply(app: &AppHandle, speaker: &Speaker, generation: u64, backend: &Ba
                     held.clear();
                     release_at = None;
                     speech = SpeechStream::default();
+                    if let Some(sink) = capture {
+                        sink.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+                    }
                     // Something to hear while a tool works, once, if Aloe hasn't spoken yet. The
-                    // tool's own label is only shown: it can be long or technical.
+                    // tool's own label is only shown: it can be long or technical. In conversation
+                    // mode the live voice says its own "one moment" instead.
                     if kind == "tool_start" && !spoke {
                         spoke = true;
-                        // Not part of the reply, so "say that again" skips it.
-                        speaker.say(tool_filler());
+                        if capture.is_none() {
+                            // Not part of the reply, so "say that again" skips it.
+                            speaker.say(tool_filler());
+                        }
                     }
                     update(app, generation, |view| {
                         view.reply.clear();
@@ -877,6 +952,9 @@ async fn reply(app: &AppHandle, speaker: &Speaker, generation: u64, backend: &Ba
                     held.clear();
                     release_at = None;
                     speech = SpeechStream::default();
+                    if let Some(sink) = capture {
+                        sink.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+                    }
                     update(app, generation, |view| view.reply.clear());
                 }
                 "reply_complete" | "done" => break 'stream,
@@ -896,7 +974,10 @@ async fn reply(app: &AppHandle, speaker: &Speaker, generation: u64, backend: &Ba
     for prompt in deferred {
         ask(app, speaker, generation, backend, prompt).await;
     }
-    speaker.flush().await;
+    // In conversation mode nothing of the reply was queued here, and the live voice may be mid-sentence.
+    if capture.is_none() {
+        speaker.flush().await;
+    }
     let asked = text.trim_end().trim_end_matches(['"', '\'', ')', '*']).ends_with('?');
     Ok(asked)
 }
@@ -906,6 +987,8 @@ async fn reply(app: &AppHandle, speaker: &Speaker, generation: u64, backend: &Ba
 /// is refused.
 async fn ask(app: &AppHandle, speaker: &Speaker, generation: u64, backend: &Backend, prompt: Prompt) {
     debug_log("voice", "prompt", format!("{prompt:?}"));
+    // Conversation mode stops hearing the microphone until the answer is in.
+    let _prompting = Prompting::enter();
     speaker.flush().await;
     if prompt.needs_visual_review() {
         speaker.say_always("Review the full command in Aloe’s approvals before deciding.");

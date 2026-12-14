@@ -90,6 +90,21 @@
       #root[data-content] .inner { padding-bottom: calc(10px * var(--scale)); }
 
       .head { display: flex; align-items: center; gap: calc(9px * var(--scale)); height: calc(34px * var(--scale)); }
+
+      /* Conversation mode: only the orb, at the top, until the conversation ends. No edge glow, no
+         label, no text and no close button (a tap, Esc or "go away" ends it); the script lifts this
+         for anything that needs reading or answering. Stop stays whenever Aloe is using the computer. */
+      #root[data-compact] .glow { opacity: 0; }
+      #root[data-compact] .island { border-radius: 999px; }
+      #root[data-compact] .inner { min-width: 0; padding: calc(5px * var(--scale)); }
+      #root[data-compact] .head { height: auto; gap: calc(6px * var(--scale)); }
+      #root[data-compact] .label, #root[data-compact] .close, #root[data-compact] .body { display: none; }
+      #root[data-compact] .orb { width: calc(40px * var(--scale)); height: calc(40px * var(--scale)); }
+      /* Aloe's backend is working in a conversation: the orb opens into a slim island that says what
+         it is doing ("Searching Gmail…"), with no transcript or reply text, and folds back after. */
+      #root[data-slim] .glow { opacity: 0; }
+      #root[data-slim] .close, #root[data-slim] .body { display: none; }
+      #root[data-slim] .inner { padding: calc(5px * var(--scale)) calc(14px * var(--scale)) calc(5px * var(--scale)) calc(5px * var(--scale)); }
       /* The orb: one of the thinking-orbs set (voice-orb.ts picks which), in the phase's tint, on a
          soft disc. The ring around it swells with the voice level (--halo, 0 to 1, set per frame),
          which is how you can see you are being heard now the orb itself does not follow your voice. */
