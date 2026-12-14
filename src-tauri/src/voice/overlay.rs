@@ -77,6 +77,9 @@ pub struct View {
     /// stays up until the conversation ends. The page shows the full island anyway while there is
     /// something to read or answer (a question, an approval, an error).
     pub compact: bool,
+    /// Conversation mode is asleep: the paid connection is closed to save money, the orb stays up
+    /// dimmed, and the first thing said wakes it (duplex.rs).
+    pub asleep: bool,
 }
 
 /// The island's rectangle, in logical pixels relative to the stage.

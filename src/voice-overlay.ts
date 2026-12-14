@@ -27,6 +27,8 @@ type View = {
   control: boolean;
   /* Conversation mode: just the orb, until there is something to read or answer. */
   compact: boolean;
+  /* Conversation mode is asleep: the orb dims until someone speaks. */
+  asleep: boolean;
 };
 type Rect = { x: number; y: number; width: number; height: number };
 
@@ -333,12 +335,13 @@ const render = (view: View) => {
   const compact = quiet && !slim;
   root.toggleAttribute("data-compact", compact);
   root.toggleAttribute("data-slim", slim);
+  root.toggleAttribute("data-asleep", compact && view.asleep);
   const working = view.control && (view.phase === "thinking" || view.phase === "transcribing");
   // What Aloe is doing right now ("Searching Gmail...") leads the island, beside the orb that
   // matches it, rather than sitting in a second line below.
   const headStatus = (view.phase === "thinking" || view.phase === "transcribing") && view.status ? view.status : null;
   setLabel(headStatus ?? (working ? CONTROL_LABEL : LABELS[view.phase]), working);
-  setOrb(voiceOrb(view.phase, view.status, view.control), view.textSize || "m", view.phase === "done" || view.phase === "error", compact);
+  setOrb(voiceOrb(view.phase, view.status, view.control), view.textSize || "m", view.phase === "done" || view.phase === "error" || (compact && view.asleep), compact);
   flow(said, view.transcript);
   if (showReply(replyText ? view.reply.trim() : "") === "rewrote") {
     // A new reply (or none): start reading along from its top.

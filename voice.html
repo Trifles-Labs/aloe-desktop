@@ -100,6 +100,9 @@
       #root[data-compact] .head { height: auto; gap: calc(6px * var(--scale)); }
       #root[data-compact] .label, #root[data-compact] .close, #root[data-compact] .body { display: none; }
       #root[data-compact] .orb { width: calc(40px * var(--scale)); height: calc(40px * var(--scale)); }
+      /* Asleep: the paid connection is closed, the orb is held still and dimmed, and speaking wakes it. */
+      #root[data-asleep] .orb { opacity: 0.4; }
+      .orb { transition: opacity 400ms ease; }
       /* Aloe's backend is working in a conversation: the orb opens into a slim island that says what
          it is doing ("Searching Gmail…"), with no transcript or reply text, and folds back after. */
       #root[data-slim] .glow { opacity: 0; }

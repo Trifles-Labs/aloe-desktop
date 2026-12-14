@@ -20,15 +20,20 @@
 //! Wire protocol: see lib/voice/live_duplex.ts. Audio is 24 kHz s16le mono both ways.
 
 use std::{
+    collections::VecDeque,
     fmt::Display,
     sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex},
     time::Duration,
 };
 
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{
+    stream::{SplitSink, SplitStream},
+    SinkExt, StreamExt,
+};
 use serde_json::{json, Value};
 use tauri::{async_runtime::JoinHandle, AppHandle};
 use tokio::{
+    net::TcpStream,
     sync::{
         mpsc::{unbounded_channel, UnboundedSender},
         oneshot,
@@ -38,11 +43,12 @@ use tokio::{
 use tokio_tungstenite::{
     connect_async,
     tungstenite::{client::IntoClientRequest, http::HeaderValue, Message},
+    MaybeTlsStream, WebSocketStream,
 };
 
 use super::{
     audio::{read_level, Capture, Earcon, Pcm16Decoder},
-    backend::Backend,
+    backend::{Backend, DuplexTicket},
     overlay::{self, Phase, View},
     realtime::{APPEND_SAMPLES, CONNECT_TIMEOUT},
     speaker::Speaker,
@@ -88,6 +94,103 @@ pub(super) fn request_end() -> bool {
     }
     END_REQUESTED.store(true, Ordering::SeqCst);
     true
+}
+
+/// How long a conversation may sit quiet before Aloe hangs up the paid Live connection and sleeps.
+/// The orb stays up and the microphone stays open (that costs nothing); speaking wakes it again.
+const SLEEP_AFTER: Duration = Duration::from_secs(30);
+/// A connection that was only a noise lets go this much sooner than a real conversation would.
+const FALSE_WAKE_GRACE: Duration = Duration::from_secs(10);
+/// Just after going to sleep the speaker's own tail is still in the room; nothing wakes it yet.
+const WAKE_COOLDOWN: Duration = Duration::from_millis(1_500);
+/// How much of the microphone is kept while asleep and sent on waking, so the first words aren't lost
+/// to the second or so it takes to reconnect.
+const PREROLL_SAMPLES: usize = 36_000;
+
+type Link = WebSocketStream<MaybeTlsStream<TcpStream>>;
+type Sink = SplitSink<Link, Message>;
+type Stream = SplitStream<Link>;
+
+/// Connects to the backend's conversation socket with a fresh one-use ticket.
+async fn open_link(backend: &Backend, ticket: &DuplexTicket) -> Result<(Sink, Stream), String> {
+    let mut request = backend.duplex_url().into_client_request().map_err(|e| e.to_string())?;
+    request.headers_mut().insert("Authorization", HeaderValue::from_str(&format!("Bearer {}", ticket.key)).map_err(|e| e.to_string())?);
+    let (socket, _) = tokio::time::timeout(CONNECT_TIMEOUT, connect_async(request))
+        .await
+        .map_err(|_| "Timed out starting the conversation.".to_string())?
+        .map_err(|e| format!("Couldn't start the conversation: {e}"))?;
+    debug_log("voice", "duplex_open", format!("max={}s idle={}s", ticket.max_seconds, ticket.idle_seconds));
+    Ok(socket.split())
+}
+
+/// The next frame from the backend, or never while asleep (there is no connection to hear from).
+async fn next_message(stream: &mut Option<Stream>) -> Option<Result<Message, tokio_tungstenite::tungstenite::Error>> {
+    match stream {
+        Some(stream) => stream.next().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Sends an event, or quietly nothing while asleep.
+async fn send_json(sink: &mut Option<Sink>, event: Value) -> Result<(), String> {
+    match sink {
+        Some(sink) => put(sink, event).await,
+        None => Ok(()),
+    }
+}
+
+/// Microphone samples as binary frames of about 100 ms, the way the backend takes them.
+async fn send_audio(sink: &mut Sink, samples: &[i16]) -> Result<(), String> {
+    for frame in samples.chunks(APPEND_SAMPLES) {
+        let bytes: Vec<u8> = frame.iter().flat_map(|sample| sample.to_le_bytes()).collect();
+        put_frame(sink, Message::Binary(bytes.into())).await?;
+    }
+    Ok(())
+}
+
+/// Tells the backend the session is over, so it books it, and closes the socket. Never fails: it is
+/// only ever cleaning up.
+async fn hang_up(sink: &mut Sink) {
+    let _ = put(sink, json!({ "type": "end" })).await;
+    let _ = tokio::time::timeout(Duration::from_secs(1), sink.send(Message::Close(None))).await;
+}
+
+/// Hears whether someone has started talking in a stream of microphone chunks, for waking a sleeping
+/// conversation. Energy only: it knows loud from quiet in this room, not speech from a door slamming,
+/// and a wrong guess costs one short connection.
+struct SpeechGate {
+    /// The room's quiet level: follows it down at once, and up only slowly, so speech doesn't raise it.
+    floor: f32,
+    /// Milliseconds of recent loudness, falling back faster than it builds.
+    loud_ms: f32,
+}
+
+impl SpeechGate {
+    fn new() -> SpeechGate {
+        SpeechGate { floor: 0.003, loud_ms: 0.0 }
+    }
+
+    fn reset(&mut self) {
+        self.loud_ms = 0.0;
+    }
+
+    /// Feeds one chunk of 24 kHz samples; true once about 150 ms of speech has been heard.
+    fn hears(&mut self, chunk: &[i16]) -> bool {
+        if chunk.is_empty() {
+            return false;
+        }
+        let ms = chunk.len() as f32 / 24.0;
+        let energy: f32 = chunk.iter().map(|&sample| (f32::from(sample) / 32_768.0).powi(2)).sum::<f32>() / chunk.len() as f32;
+        let rms = energy.sqrt();
+        if rms < self.floor {
+            self.floor = rms.max(0.0005);
+        } else {
+            self.floor += (rms - self.floor) * (ms / 20_000.0).min(1.0);
+        }
+        let loud = rms > (self.floor * 3.0).max(0.012);
+        self.loud_ms = if loud { self.loud_ms + ms } else { (self.loud_ms - ms * 2.0).max(0.0) };
+        self.loud_ms >= 150.0
+    }
 }
 
 /// A running conversation, owned by the session in mod.rs.
@@ -190,25 +293,19 @@ async fn conversation(app: &AppHandle, speaker: &Speaker, generation: u64, backe
         })
     };
 
-    let mut request = backend.duplex_url().into_client_request().map_err(|e| e.to_string())?;
-    request.headers_mut().insert("Authorization", HeaderValue::from_str(&format!("Bearer {}", ticket.key)).map_err(|e| e.to_string())?);
-    let connected = tokio::time::timeout(CONNECT_TIMEOUT, connect_async(request)).await;
     // Live streams digital silence while it has nothing to say; play_live drops it, and the device
     // stays open between turns so the next sentence isn't clipped by it reopening.
     speaker.keep_open(true);
-    let (socket, _) = match connected {
-        Ok(Ok(socket)) => socket,
-        Ok(Err(error)) => {
+    let (first_sink, first_stream) = match open_link(backend, &ticket).await {
+        Ok(link) => link,
+        Err(error) => {
             meter.abort();
-            return Err(format!("Couldn't start the conversation: {error}"));
-        }
-        Err(_) => {
-            meter.abort();
-            return Err("Timed out starting the conversation.".to_string());
+            return Err(error);
         }
     };
-    let (mut sink, mut stream) = socket.split();
-    debug_log("voice", "duplex_open", format!("max={}s idle={}s headphones={headphones}", ticket.max_seconds, ticket.idle_seconds));
+    let mut sink: Option<Sink> = Some(first_sink);
+    let mut stream: Option<Stream> = Some(first_stream);
+    debug_log("voice", "duplex_start", format!("headphones={headphones} sleeps_after={}s", SLEEP_AFTER.as_secs()));
 
     let mut decoder = Pcm16Decoder::default();
     let mut samples: Vec<f32> = Vec::new();
@@ -230,6 +327,28 @@ async fn conversation(app: &AppHandle, speaker: &Speaker, generation: u64, backe
     let mut closed_reason: Option<String> = None;
     // Aloe asked to close the conversation: when, whether its goodbye has started, and since when it has been quiet.
     let mut ending: Option<(Instant, bool, Option<Instant>)> = None;
+    // Asleep: the Live connection is closed (it bills only while open), but the orb, the microphone and
+    // the chat conversation carry on, and the first speech wakes it.
+    let mut slept_at = Instant::now();
+    let mut last_activity = Instant::now();
+    let mut gate = SpeechGate::new();
+    let mut preroll: VecDeque<Vec<i16>> = VecDeque::new();
+    let mut preroll_samples = 0usize;
+    macro_rules! fall_asleep {
+        ($why:expr) => {{
+            debug_log("voice", "duplex_sleep", $why);
+            if let Some(mut link) = sink.take() {
+                hang_up(&mut link).await;
+            }
+            stream = None;
+            slept_at = Instant::now();
+            muted_for_prompt = false;
+            preroll.clear();
+            preroll_samples = 0;
+            gate.reset();
+            super::update(app, generation, |view| view.asleep = true);
+        }};
+    }
     let mut ticker = tokio::time::interval(Duration::from_millis(100));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -240,6 +359,47 @@ async fn conversation(app: &AppHandle, speaker: &Speaker, generation: u64, backe
             chunk = audio.recv() => {
                 let Some(chunk) = chunk else { break Err("The microphone stopped.".to_string()) };
                 let prompting = PROMPTING.load(Ordering::SeqCst) > 0;
+                if sink.is_none() {
+                    // Asleep. Keep the last second or so, and listen for someone starting to talk.
+                    preroll_samples += chunk.len();
+                    preroll.push_back(chunk.clone());
+                    while preroll_samples > PREROLL_SAMPLES {
+                        match preroll.pop_front() {
+                            Some(old) => preroll_samples -= old.len(),
+                            None => break,
+                        }
+                    }
+                    if prompting || !gate.hears(&chunk) || Instant::now() < slept_at + WAKE_COOLDOWN {
+                        continue;
+                    }
+                    debug_log("voice", "duplex_wake", "speech heard");
+                    super::update(app, generation, |view| {
+                        view.asleep = false;
+                        view.status = Some("Listening".to_string());
+                    });
+                    let woken = match backend.duplex_session().await {
+                        Ok(ticket) => open_link(backend, &ticket).await,
+                        Err(error) => Err(error),
+                    };
+                    let (mut new_sink, new_stream) = match woken {
+                        Ok(link) => link,
+                        Err(error) => break Err(error),
+                    };
+                    // What was said while it connected goes first, so the start of the sentence isn't lost.
+                    let backlog: Vec<i16> = preroll.drain(..).flatten().collect();
+                    preroll_samples = 0;
+                    if let Err(error) = send_audio(&mut new_sink, &backlog).await {
+                        break Err(error);
+                    }
+                    sink = Some(new_sink);
+                    stream = Some(new_stream);
+                    gate.reset();
+                    pending.clear();
+                    muted_for_prompt = false;
+                    // A wake that turns out to be a noise lets go after FALSE_WAKE_GRACE; real talk resets this.
+                    last_activity = Instant::now().checked_sub(SLEEP_AFTER - FALSE_WAKE_GRACE).unwrap_or_else(Instant::now);
+                    continue;
+                }
                 if speaker.live_speaking() {
                     echo_until = Instant::now() + ECHO_TAIL;
                 }
@@ -255,13 +415,15 @@ async fn conversation(app: &AppHandle, speaker: &Speaker, generation: u64, backe
                     pending.extend(chunk);
                 }
                 if pending.len() >= APPEND_SAMPLES {
-                    let bytes: Vec<u8> = pending.drain(..).flat_map(i16::to_le_bytes).collect();
-                    if let Err(error) = put_frame(&mut sink, Message::Binary(bytes.into())).await {
-                        break Err(error);
+                    let frame: Vec<i16> = pending.drain(..).collect();
+                    if let Some(link) = sink.as_mut() {
+                        if let Err(error) = send_audio(link, &frame).await {
+                            break Err(error);
+                        }
                     }
                 }
             },
-            message = stream.next() => {
+            message = next_message(&mut stream) => {
                 let raw = match message {
                     Some(Ok(Message::Text(raw))) => raw,
                     Some(Ok(Message::Binary(bytes))) => {
@@ -270,9 +432,17 @@ async fn conversation(app: &AppHandle, speaker: &Speaker, generation: u64, backe
                         speaker.play_live(&samples).await;
                         continue;
                     }
-                    Some(Ok(Message::Close(_))) | None => break Ok(()),
+                    // The connection went (the backend closed it, or the network did): sleep, and the next
+                    // thing said opens a new one. Only a failure to open that one ends the conversation.
+                    Some(Ok(Message::Close(_))) | None => {
+                        fall_asleep!("connection closed");
+                        continue;
+                    }
                     Some(Ok(_)) => continue,
-                    Some(Err(error)) => break Err(format!("The conversation disconnected: {error}")),
+                    Some(Err(error)) => {
+                        fall_asleep!(format!("connection error: {error}"));
+                        continue;
+                    }
                 };
                 let Ok(event) = serde_json::from_str::<Value>(raw.as_str()) else { continue };
                 let delta = event.get("delta").and_then(Value::as_str).unwrap_or_default().to_string();
@@ -305,6 +475,7 @@ async fn conversation(app: &AppHandle, speaker: &Speaker, generation: u64, backe
                         heard.push_str(&delta);
                         utterance.push_str(&delta);
                         last_user_delta = now;
+                        last_activity = now;
                         if headphones && speaker.live_speaking() {
                             // Talking over Aloe: it stops, as a person would.
                             speaker.cut_audio();
@@ -324,6 +495,7 @@ async fn conversation(app: &AppHandle, speaker: &Speaker, generation: u64, backe
                             continue;
                         }
                         heard_closed = true;
+                        last_activity = Instant::now();
                         assistant.push_str(&delta);
                         // While the backend is working, Live's "one moment" isn't the answer to show.
                         if !chat_shown && waiting.is_none() && current.is_none() {
@@ -340,12 +512,13 @@ async fn conversation(app: &AppHandle, speaker: &Speaker, generation: u64, backe
                         if id.is_empty() {
                             continue;
                         }
+                        last_activity = Instant::now();
                         debug_log("voice", "duplex_delegation", format!("id={id} heard so far={heard:?}"));
                         // A newer request replaces whatever was being worked on, as speaking over Aloe does in push-to-talk.
                         if let Some(old) = current.take() {
                             let old_id = old.id.clone();
                             cancel(old, backend);
-                            let _ = put(&mut sink, json!({ "type": "delegation_done", "delegationId": old_id })).await;
+                            let _ = send_json(&mut sink, json!({ "type": "delegation_done", "delegationId": old_id })).await;
                         }
                         if let Some(old) = waiting.take() {
                             abort_waiting(old);
@@ -368,8 +541,11 @@ async fn conversation(app: &AppHandle, speaker: &Speaker, generation: u64, backe
                         debug_log("voice", "duplex_state", event.get("state").and_then(Value::as_str).unwrap_or_default());
                     }
                     "closed" => {
-                        closed_reason = Some(event.get("reason").and_then(Value::as_str).unwrap_or("closed").to_string());
-                        break Ok(());
+                        // Quiet too long, or out of time on this connection: sleep rather than end, so a
+                        // conversation outlives any one connection.
+                        let reason = event.get("reason").and_then(Value::as_str).unwrap_or("closed").to_string();
+                        fall_asleep!(format!("backend closed it ({reason})"));
+                        continue;
                     }
                     "error" => {
                         let message = event.get("message").and_then(Value::as_str).unwrap_or("The conversation failed.");
@@ -392,6 +568,7 @@ async fn conversation(app: &AppHandle, speaker: &Speaker, generation: u64, backe
                     }
                 };
                 chat_shown = true;
+                last_activity = Instant::now();
                 if END_REQUESTED.swap(false, Ordering::SeqCst) && ending.is_none() {
                     ending = Some((Instant::now(), false, None));
                 }
@@ -400,12 +577,20 @@ async fn conversation(app: &AppHandle, speaker: &Speaker, generation: u64, backe
                     view.phase = Phase::Listening;
                     view.status = None;
                 });
-                if let Err(error) = put(&mut sink, json!({ "type": "commentary", "delegationId": done.id, "text": text })).await {
+                if let Err(error) = send_json(&mut sink, json!({ "type": "commentary", "delegationId": done.id, "text": text })).await {
                     break Err(error);
                 }
             },
             _ = ticker.tick() => {
                 let prompting = PROMPTING.load(Ordering::SeqCst) > 0;
+                // Quiet for a while with nothing in flight: hang up the paid connection and sleep.
+                if speaker.live_speaking() {
+                    last_activity = Instant::now();
+                }
+                if sink.is_some() && waiting.is_none() && current.is_none() && ending.is_none() && !prompting && Instant::now() >= last_activity + SLEEP_AFTER {
+                    fall_asleep!("quiet for a while");
+                    continue;
+                }
                 // "Go away", once they have finished saying it (so "go away from this file…" isn't cut short).
                 if !utterance.is_empty() && Instant::now() >= last_user_delta + DISMISS_SETTLE && is_dismissal(&utterance) {
                     closed_reason = Some("dismissed".to_string());
@@ -447,7 +632,7 @@ async fn conversation(app: &AppHandle, speaker: &Speaker, generation: u64, backe
                 }
                 if prompting != muted_for_prompt {
                     muted_for_prompt = prompting;
-                    if let Err(error) = put(&mut sink, json!({ "type": "mute", "on": prompting })).await {
+                    if let Err(error) = send_json(&mut sink, json!({ "type": "mute", "on": prompting })).await {
                         break Err(error);
                     }
                 }
@@ -465,7 +650,7 @@ async fn conversation(app: &AppHandle, speaker: &Speaker, generation: u64, backe
                 if said.is_empty() {
                     abort_waiting_handles(request.screen, request.desk);
                     let text = "I didn't catch what they asked. Ask them to say it again.";
-                    if let Err(error) = put(&mut sink, json!({ "type": "commentary", "delegationId": request.id, "text": text })).await {
+                    if let Err(error) = send_json(&mut sink, json!({ "type": "commentary", "delegationId": request.id, "text": text })).await {
                         break Err(error);
                     }
                     continue;
@@ -504,8 +689,9 @@ async fn conversation(app: &AppHandle, speaker: &Speaker, generation: u64, backe
     if let Some(request) = waiting.take() {
         abort_waiting(request);
     }
-    let _ = put(&mut sink, json!({ "type": "end" })).await;
-    let _ = tokio::time::timeout(Duration::from_secs(1), sink.send(Message::Close(None))).await;
+    if let Some(mut link) = sink.take() {
+        hang_up(&mut link).await;
+    }
     super::overlay::level(app, 0.0);
     debug_log("voice", "duplex_close", format!("reason={closed_reason:?} result={result:?}"));
 
@@ -565,7 +751,53 @@ fn is_dismissal(said: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::is_dismissal;
+    use super::{is_dismissal, SpeechGate};
+
+    /// 10 ms chunks at 24 kHz of a tone at `amplitude` (0–1), `ms` long.
+    fn tone(amplitude: f32, ms: usize) -> Vec<Vec<i16>> {
+        (0..ms / 10)
+            .map(|chunk| (0..240).map(|i| ((((chunk * 240 + i) as f32) * 0.35).sin() * amplitude * 32_767.0) as i16).collect())
+            .collect()
+    }
+
+    /// Whether any chunk woke it. Every chunk is fed: it learns the room from all of them, not just up to the first hit.
+    fn heard(gate: &mut SpeechGate, chunks: &[Vec<i16>]) -> bool {
+        let mut any = false;
+        for chunk in chunks {
+            any |= gate.hears(chunk);
+        }
+        any
+    }
+
+    #[test]
+    fn a_quiet_room_never_wakes_it() {
+        let mut gate = SpeechGate::new();
+        assert!(!heard(&mut gate, &tone(0.004, 5_000)));
+    }
+
+    #[test]
+    fn talking_after_a_quiet_spell_wakes_it_within_a_fraction_of_a_second() {
+        let mut gate = SpeechGate::new();
+        assert!(!heard(&mut gate, &tone(0.004, 3_000)));
+        assert!(heard(&mut gate, &tone(0.2, 300)));
+    }
+
+    #[test]
+    fn a_click_is_not_speech() {
+        let mut gate = SpeechGate::new();
+        heard(&mut gate, &tone(0.004, 2_000));
+        assert!(!heard(&mut gate, &tone(0.5, 30)));
+        assert!(!heard(&mut gate, &tone(0.004, 1_000)));
+    }
+
+    #[test]
+    fn a_steady_hum_is_learned_as_the_room_and_stops_counting() {
+        let mut gate = SpeechGate::new();
+        // Loud at first, but it never changes, so after a while it is just what the room sounds like.
+        heard(&mut gate, &tone(0.05, 60_000));
+        assert!(!heard(&mut gate, &tone(0.05, 2_000)));
+    }
+
 
     #[test]
     fn going_away_is_understood_with_its_usual_padding() {
