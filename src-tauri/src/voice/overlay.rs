@@ -80,6 +80,12 @@ pub struct View {
     /// Conversation mode is asleep: the paid connection is closed to save money, the orb stays up
     /// dimmed, and the first thing said wakes it (duplex.rs).
     pub asleep: bool,
+    /// Conversation mode: how much of the closest limit is used, 0 to 1, drawn as a ring filling around
+    /// the orb. `None` (an older backend) draws no ring.
+    pub usage: Option<f32>,
+    /// Which limit the ring shows, whichever is closest to running out: "conversation" (this month's
+    /// conversation minutes), "five_hour" or "weekly".
+    pub usage_kind: Option<&'static str>,
 }
 
 /// The island's rectangle, in logical pixels relative to the stage.

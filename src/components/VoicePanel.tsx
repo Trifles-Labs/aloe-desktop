@@ -111,7 +111,7 @@ export function VoicePanel({ config, setConfig }: Props) {
       <ControlRow
         icon={MessagesSquare}
         title="Conversation mode (experimental)"
-        detail="Tap the keys once and just talk: only a small orb shows at the top of the screen, and Aloe keeps listening until you tap the keys again, press Esc, or tell it to go away. After about 30 seconds of quiet it dims and stops using conversation minutes; just start talking and it wakes. Your voice goes through Aloe's servers while it is awake, and it uses your plan's conversation minutes. Hold the keys any time for normal push-to-talk."
+        detail="Tap the keys once and just talk: only a small orb shows at the top of the screen, and Aloe keeps listening until you tap the keys again, press Esc, or tell it to go away. After about 8 seconds of quiet it dims and stops using conversation minutes; just start talking and it wakes. Your voice goes through Aloe's servers while it is awake, and it uses your plan's conversation minutes. Hold the keys any time for normal push-to-talk."
         control={<Switch checked={prefs.conversationMode} disabled={off} label="Conversation mode" onChange={(on) => setPref("conversationMode", on)} />}
       />
       <ControlRow

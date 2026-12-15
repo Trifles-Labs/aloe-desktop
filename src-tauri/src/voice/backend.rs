@@ -41,6 +41,31 @@ pub struct DuplexTicket {
     pub key: String,
     pub max_seconds: u64,
     pub idle_seconds: u64,
+    pub usage: DuplexUsage,
+}
+
+/// How far along the limits are, for the usage ring around the orb: this month's conversation time
+/// against the plan's allowance (seconds), and how much of the 5-hour and weekly allowances are used
+/// (percent, 0 to 100). All zero when an older backend doesn't say.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct DuplexUsage {
+    pub used_seconds: u64,
+    pub allowance_seconds: u64,
+    pub five_hour_percent: f32,
+    pub weekly_percent: f32,
+}
+
+impl DuplexUsage {
+    fn from_body(body: &Value) -> DuplexUsage {
+        let count = |name: &str| body.get(name).and_then(Value::as_u64).unwrap_or(0);
+        let percent = |name: &str| body.get(name).and_then(Value::as_f64).unwrap_or(0.0).clamp(0.0, 100.0) as f32;
+        DuplexUsage {
+            used_seconds: count("usedSeconds"),
+            allowance_seconds: count("allowanceSeconds"),
+            five_hour_percent: percent("fiveHourPercent"),
+            weekly_percent: percent("weeklyPercent"),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -112,7 +137,24 @@ impl Backend {
         let body: Value = ok_json(response, "Couldn't start the conversation").await?;
         let key = body.get("key").and_then(Value::as_str).map(str::to_string).ok_or_else(|| "Couldn't start the conversation: no key in the reply.".to_string())?;
         let seconds = |name: &str, fallback: u64| body.get(name).and_then(Value::as_u64).filter(|n| *n > 0).unwrap_or(fallback);
-        Ok(DuplexTicket { key, max_seconds: seconds("maxSeconds", 600), idle_seconds: seconds("idleSeconds", 25) })
+        Ok(DuplexTicket { key, max_seconds: seconds("maxSeconds", 600), idle_seconds: seconds("idleSeconds", 25), usage: DuplexUsage::from_body(&body) })
+    }
+
+    /// The usage figures alone, to keep the ring current while a conversation is open. `None` on any
+    /// failure: the ring just keeps what it has.
+    pub async fn duplex_usage(&self) -> Option<DuplexUsage> {
+        let response = self
+            .client
+            .get(format!("{}/api/voice/duplex-usage", self.api_url))
+            .bearer_auth(&self.user_token)
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        Some(DuplexUsage::from_body(&response.json().await.ok()?))
     }
 
     /// The backend's conversation-mode socket, on the same host as the API.

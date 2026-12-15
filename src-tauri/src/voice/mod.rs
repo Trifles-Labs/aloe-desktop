@@ -903,10 +903,16 @@ async fn reply(app: &AppHandle, speaker: &Speaker, generation: u64, backend: &Ba
                         release_at = Some(tokio::time::Instant::now() + SPEECH_HOLD);
                     }
                     let shown = text.clone();
+                    let in_conversation = capture.is_some();
                     update(app, generation, |view| {
-                        view.phase = Phase::Speaking;
+                        // A conversation-mode turn leaves the phase to the conversation loop (duplex.rs), which
+                        // sets it from what is audible. Setting it here too made the island flip between
+                        // working and speaking on every streamed word.
+                        if !in_conversation {
+                            view.phase = Phase::Speaking;
+                            view.status = None;
+                        }
                         view.reply = shown;
-                        view.status = None;
                     });
                 }
                 kind @ ("status" | "notice" | "tool_start") => {

@@ -29,6 +29,11 @@ type View = {
   compact: boolean;
   /* Conversation mode is asleep: the orb dims until someone speaks. */
   asleep: boolean;
+  /* Conversation mode: share of this month's conversation allowance used (0 to 1), drawn as a ring
+     around the orb. Missing when the backend didn't say. */
+  usage?: number | null;
+  /* Which limit the ring shows: whichever is closest to running out. */
+  usageKind?: "conversation" | "five_hour" | "weekly" | null;
 };
 type Rect = { x: number; y: number; width: number; height: number };
 
@@ -278,6 +283,28 @@ const setOrb = (next: OrbSpec, textSize: string, held: boolean, compact: boolean
   else orbHandle?.play();
 };
 
+/* The usage ring around the orb: a circle that fills toward whichever limit is closest to running out
+   (this month's conversation time, the 5-hour allowance or the weekly one; Rust picks). Hidden outside
+   conversation mode (no value). The ring turns gold near the end and red at the end. */
+const USAGE_NAMES: Record<string, string> = {
+  conversation: "this month's conversation time",
+  five_hour: "the 5-hour limit",
+  weekly: "the weekly limit",
+};
+const usageFill = document.getElementById("usage-fill") as SVGCircleElement | null;
+const usageRing = document.getElementById("usage") as SVGSVGElement | null;
+const setUsage = (usage: number | null, kind: string) => {
+  if (!usageFill || !usageRing) return;
+  usageRing.toggleAttribute("data-on", usage !== null);
+  if (usage === null) return;
+  const used = Math.min(1, Math.max(0, usage));
+  // pathLength is 100, so the dash is a percentage. A sliver always shows once anything is used.
+  usageFill.style.strokeDasharray = `${used > 0 ? Math.max(used * 100, 1.5) : 0} 100`;
+  usageRing.dataset.level = used >= 0.95 ? "out" : used >= 0.8 ? "low" : "ok";
+  usageRing.dataset.kind = kind;
+  usageRing.setAttribute("aria-label", `${Math.round(used * 100)}% of ${USAGE_NAMES[kind] ?? USAGE_NAMES.conversation} used`);
+};
+
 const setLabel = (text: string, control: boolean) => {
   label.toggleAttribute("data-control", control);
   if (label.textContent === text) return;
@@ -299,7 +326,33 @@ const announce = (text: string) => {
 let phase: Phase = "idle";
 let hideTimer = 0;
 
+/* The orb opens into the slim "what Aloe is doing" island while the backend works. Phases flip
+   quickly during a turn (working, a word of speech, working again between tool calls), so the
+   island is debounced: it only opens once the work has lasted a moment (a quick answer never opens
+   it), and only folds back once the work has really stopped. Without this it kept expanding and
+   shrinking. */
+const SLIM_IN_MS = 450;
+const SLIM_OUT_MS = 1100;
+let slimOn = false;
+let slimTimer = 0;
+let lastHeadStatus: string | null = null;
+let lastView: View | null = null;
+const settleSlim = (want: boolean) => {
+  if (want === slimOn) {
+    window.clearTimeout(slimTimer);
+    slimTimer = 0;
+    return;
+  }
+  if (slimTimer) return;
+  slimTimer = window.setTimeout(() => {
+    slimTimer = 0;
+    slimOn = want;
+    if (lastView) render(lastView);
+  }, want ? SLIM_IN_MS : SLIM_OUT_MS);
+};
+
 const render = (view: View) => {
+  lastView = view;
   // Styling first, so even a fading island keeps the size and contrast the user chose.
   document.documentElement.dataset.size = view.textSize || "m";
   document.documentElement.dataset.contrast = view.highContrast ? "high" : "normal";
@@ -310,6 +363,9 @@ const render = (view: View) => {
   if (view.phase === "idle") {
     // Keep the old text while the island rises away.
     delete root.dataset.open;
+    window.clearTimeout(slimTimer);
+    slimTimer = 0;
+    slimOn = false;
     report(null);
     window.clearTimeout(hideTimer);
     hideTimer = window.setTimeout(stop, 700);
@@ -331,16 +387,22 @@ const render = (view: View) => {
   const quiet = view.compact && !prompt && view.phase !== "error";
   // While Aloe's backend is working (searching, calling tools, using the computer) the orb opens
   // into a slim island that says what it is doing, then folds back down to the orb.
-  const slim = quiet && (view.phase === "thinking" || view.phase === "transcribing");
+  settleSlim(quiet && (view.phase === "thinking" || view.phase === "transcribing"));
+  const slim = quiet && slimOn;
   const compact = quiet && !slim;
   root.toggleAttribute("data-compact", compact);
   root.toggleAttribute("data-slim", slim);
   root.toggleAttribute("data-asleep", compact && view.asleep);
+  setUsage(view.usage ?? null, view.usageKind ?? "conversation");
   const working = view.control && (view.phase === "thinking" || view.phase === "transcribing");
   // What Aloe is doing right now ("Searching Gmail...") leads the island, beside the orb that
   // matches it, rather than sitting in a second line below.
   const headStatus = (view.phase === "thinking" || view.phase === "transcribing") && view.status ? view.status : null;
-  setLabel(headStatus ?? (working ? CONTROL_LABEL : LABELS[view.phase]), working);
+  if (headStatus) lastHeadStatus = headStatus;
+  // While the slim island lingers after the work stops, keep saying what it was doing rather than
+  // flashing "Listening" for a second before it folds away.
+  const lingering = slim && view.phase !== "thinking" && view.phase !== "transcribing" ? lastHeadStatus : null;
+  setLabel(headStatus ?? lingering ?? (working ? CONTROL_LABEL : LABELS[view.phase]), working);
   setOrb(voiceOrb(view.phase, view.status, view.control), view.textSize || "m", view.phase === "done" || view.phase === "error" || (compact && view.asleep), compact);
   flow(said, view.transcript);
   if (showReply(replyText ? view.reply.trim() : "") === "rewrote") {

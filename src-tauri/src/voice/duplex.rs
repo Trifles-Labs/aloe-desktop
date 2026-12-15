@@ -48,7 +48,7 @@ use tokio_tungstenite::{
 
 use super::{
     audio::{read_level, Capture, Earcon, Pcm16Decoder},
-    backend::{Backend, DuplexTicket},
+    backend::{Backend, DuplexTicket, DuplexUsage},
     overlay::{self, Phase, View},
     realtime::{APPEND_SAMPLES, CONNECT_TIMEOUT},
     speaker::Speaker,
@@ -98,9 +98,11 @@ pub(super) fn request_end() -> bool {
 
 /// How long a conversation may sit quiet before Aloe hangs up the paid Live connection and sleeps.
 /// The orb stays up and the microphone stays open (that costs nothing); speaking wakes it again.
-const SLEEP_AFTER: Duration = Duration::from_secs(30);
+const SLEEP_AFTER: Duration = Duration::from_secs(8);
 /// A connection that was only a noise lets go this much sooner than a real conversation would.
-const FALSE_WAKE_GRACE: Duration = Duration::from_secs(10);
+/// Must stay shorter than SLEEP_AFTER (the difference is how long the last-activity clock is wound back).
+const FALSE_WAKE_GRACE: Duration = Duration::from_secs(4);
+const _: () = assert!(FALSE_WAKE_GRACE.as_secs() < SLEEP_AFTER.as_secs());
 /// Just after going to sleep the speaker's own tail is still in the room; nothing wakes it yet.
 const WAKE_COOLDOWN: Duration = Duration::from_millis(1_500);
 /// How much of the microphone is kept while asleep and sent on waking, so the first words aren't lost
@@ -265,6 +267,74 @@ fn cancel(turn: Running, backend: &Backend) {
     }
 }
 
+/// What the usage ring around the orb shows: whichever limit is closest to running out, so the ring
+/// always answers "how close am I to being stopped?". Three candidates: this month's conversation
+/// minutes (which grow live while the paid connection is open), and the 5-hour and weekly allowances
+/// (refreshed from the backend).
+struct Ring {
+    /// Conversation seconds used this month, not counting the connection that is open right now.
+    used_base: f32,
+    allowance: f32,
+    five_hour: f32,
+    weekly: f32,
+}
+
+type Figure = (f32, &'static str);
+
+impl Ring {
+    fn new(usage: DuplexUsage) -> Ring {
+        let mut ring = Ring { used_base: 0.0, allowance: 0.0, five_hour: 0.0, weekly: 0.0 };
+        ring.merge(usage, false);
+        ring
+    }
+
+    /// Takes fresh figures. While the connection is open the backend's conversation count lacks the
+    /// session in progress (it is recorded when the session closes), so it is only taken while asleep,
+    /// and never allowed to go backwards.
+    fn merge(&mut self, usage: DuplexUsage, awake: bool) {
+        if !awake {
+            self.used_base = self.used_base.max(usage.used_seconds as f32);
+        }
+        self.allowance = usage.allowance_seconds as f32;
+        self.five_hour = usage.five_hour_percent / 100.0;
+        self.weekly = usage.weekly_percent / 100.0;
+    }
+
+    /// The closest limit as a 0 to 1 fill and its name, or `None` when the backend sent nothing at
+    /// all (an older backend). `awake_since` is when the paid connection last opened, if it is open.
+    fn figure(&self, awake_since: Option<Instant>) -> Option<Figure> {
+        if self.allowance <= 0.0 && self.five_hour <= 0.0 && self.weekly <= 0.0 {
+            return None;
+        }
+        let used = self.used_base + awake_since.map_or(0.0, |since| since.elapsed().as_secs_f32());
+        let conversation = if self.allowance > 0.0 { used / self.allowance } else { 0.0 };
+        let mut best: Figure = (conversation, "conversation");
+        for candidate in [(self.five_hour, "five_hour"), (self.weekly, "weekly")] {
+            if candidate.0 > best.0 {
+                best = candidate;
+            }
+        }
+        Some((best.0.clamp(0.0, 1.0), best.1))
+    }
+}
+
+/// What changes on screen: the fill in half-percent steps, and which limit it is.
+fn figure_key(figure: Option<Figure>) -> Option<(i32, &'static str)> {
+    figure.map(|(fill, kind)| ((fill * 200.0).round() as i32, kind))
+}
+
+/// Aborts a background task when the conversation ends, however it ends.
+struct AbortOnDrop(tauri::async_runtime::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// How often the ring's 5-hour and weekly figures are re-read while a conversation is up.
+const USAGE_REFRESH: Duration = Duration::from_secs(60);
+
 async fn conversation(app: &AppHandle, speaker: &Speaker, generation: u64, backend: &Backend, mut stop: oneshot::Receiver<()>) -> Result<(), String> {
     super::place_overlay(app).await;
     let ticket = backend.duplex_session().await?;
@@ -280,8 +350,34 @@ async fn conversation(app: &AppHandle, speaker: &Speaker, generation: u64, backe
     let capture = tauri::async_runtime::spawn_blocking(move || Capture::start(chunks, None))
         .await
         .map_err(|e| e.to_string())??;
+    // The usage ring: the limit closest to running out (see Ring). Conversation time counts the time
+    // this session has been awake, since only an open connection bills.
+    let mut ring = Ring::new(ticket.usage);
+    let mut awake_since: Option<Instant> = Some(Instant::now());
+    let mut shown = ring.figure(awake_since);
     super::update(app, generation, |view| {
-        *view = View { phase: Phase::Listening, status: Some("Connecting…".to_string()), compact: true, ..View::default() };
+        *view = View {
+            phase: Phase::Listening,
+            status: Some("Connecting…".to_string()),
+            compact: true,
+            usage: shown.map(|figure| figure.0),
+            usage_kind: shown.map(|figure| figure.1),
+            ..View::default()
+        };
+    });
+    // The 5-hour and weekly figures move as Aloe works, so they are re-read now and then. The reader
+    // only leaves its latest answer here; the loop below picks it up.
+    let fresh_usage: Arc<Mutex<Option<DuplexUsage>>> = Arc::new(Mutex::new(None));
+    let _usage_reader = AbortOnDrop({
+        let (backend, fresh) = (backend.clone(), fresh_usage.clone());
+        tauri::async_runtime::spawn(async move {
+            loop {
+                tokio::time::sleep(USAGE_REFRESH).await;
+                if let Some(usage) = backend.duplex_usage().await {
+                    *fresh.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(usage);
+                }
+            }
+        })
     });
     let meter = {
         let (app, level) = (app.clone(), capture.meter());
@@ -342,6 +438,9 @@ async fn conversation(app: &AppHandle, speaker: &Speaker, generation: u64, backe
             }
             stream = None;
             slept_at = Instant::now();
+            if let Some(since) = awake_since.take() {
+                ring.used_base += since.elapsed().as_secs_f32();
+            }
             muted_for_prompt = false;
             preroll.clear();
             preroll_samples = 0;
@@ -378,7 +477,11 @@ async fn conversation(app: &AppHandle, speaker: &Speaker, generation: u64, backe
                         view.status = Some("Listening".to_string());
                     });
                     let woken = match backend.duplex_session().await {
-                        Ok(ticket) => open_link(backend, &ticket).await,
+                        Ok(ticket) => {
+                            // The backend's count may not include the session that just closed yet, so never go back.
+                            ring.merge(ticket.usage, false);
+                            open_link(backend, &ticket).await
+                        }
                         Err(error) => Err(error),
                     };
                     let (mut new_sink, new_stream) = match woken {
@@ -393,6 +496,7 @@ async fn conversation(app: &AppHandle, speaker: &Speaker, generation: u64, backe
                     }
                     sink = Some(new_sink);
                     stream = Some(new_stream);
+                    awake_since = Some(Instant::now());
                     gate.reset();
                     pending.clear();
                     muted_for_prompt = false;
@@ -583,6 +687,19 @@ async fn conversation(app: &AppHandle, speaker: &Speaker, generation: u64, backe
             },
             _ = ticker.tick() => {
                 let prompting = PROMPTING.load(Ordering::SeqCst) > 0;
+                // The usage ring: take the backend's latest 5-hour and weekly figures, and let the
+                // conversation time creep up while the connection is open. Pushed when it visibly moves.
+                if let Some(latest) = fresh_usage.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+                    ring.merge(latest, awake_since.is_some());
+                }
+                let figure = ring.figure(awake_since);
+                if figure_key(figure) != figure_key(shown) {
+                    shown = figure;
+                    super::update(app, generation, |view| {
+                        view.usage = figure.map(|f| f.0);
+                        view.usage_kind = figure.map(|f| f.1);
+                    });
+                }
                 // Quiet for a while with nothing in flight: hang up the paid connection and sleep.
                 if speaker.live_speaking() {
                     last_activity = Instant::now();
@@ -751,7 +868,49 @@ fn is_dismissal(said: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_dismissal, SpeechGate};
+    use super::{is_dismissal, figure_key, DuplexUsage, Ring, SpeechGate};
+
+    fn usage(used: u64, allowance: u64, five_hour: f32, weekly: f32) -> DuplexUsage {
+        DuplexUsage { used_seconds: used, allowance_seconds: allowance, five_hour_percent: five_hour, weekly_percent: weekly }
+    }
+
+    #[test]
+    fn the_ring_shows_whichever_limit_is_closest() {
+        // 6 of 30 minutes this month (20%), 5-hour at 70%, weekly at 40%: the 5-hour limit is closest.
+        let ring = Ring::new(usage(360, 1800, 70.0, 40.0));
+        let (fill, kind) = ring.figure(None).expect("a figure");
+        assert_eq!(kind, "five_hour");
+        assert!((fill - 0.7).abs() < 1e-4);
+        // The weekly limit takes over once it is further along.
+        let ring = Ring::new(usage(360, 1800, 70.0, 91.5));
+        assert_eq!(ring.figure(None).map(|f| f.1), Some("weekly"));
+        // And conversation minutes when those are.
+        let ring = Ring::new(usage(1500, 1800, 10.0, 20.0));
+        let (fill, kind) = ring.figure(None).expect("a figure");
+        assert_eq!(kind, "conversation");
+        assert!((fill - 1500.0 / 1800.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn the_ring_is_empty_for_a_backend_that_sends_nothing_and_never_overfills() {
+        assert!(Ring::new(DuplexUsage::default()).figure(None).is_none());
+        let full = Ring::new(usage(9999, 600, 0.0, 0.0)).figure(None).expect("a figure");
+        assert_eq!(full.0, 1.0);
+        // A fresh account still gets a (empty) ring once the allowance is known.
+        assert_eq!(figure_key(Ring::new(usage(0, 600, 0.0, 0.0)).figure(None)), Some((0, "conversation")));
+    }
+
+    #[test]
+    fn merging_never_takes_conversation_time_back_and_only_trusts_it_while_asleep() {
+        let mut ring = Ring::new(usage(600, 1800, 0.0, 0.0));
+        ring.merge(usage(300, 1800, 50.0, 0.0), false);
+        assert_eq!(ring.used_base, 600.0);
+        ring.merge(usage(900, 1800, 50.0, 0.0), true);
+        assert_eq!(ring.used_base, 600.0);
+        assert_eq!(ring.figure(None).map(|f| f.1), Some("five_hour"));
+        ring.merge(usage(900, 1800, 50.0, 0.0), false);
+        assert_eq!(ring.used_base, 900.0);
+    }
 
     /// 10 ms chunks at 24 kHz of a tone at `amplitude` (0–1), `ms` long.
     fn tone(amplitude: f32, ms: usize) -> Vec<Vec<i16>> {
