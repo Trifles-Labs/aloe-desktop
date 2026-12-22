@@ -1,7 +1,7 @@
 /* The one bar above an Aloe Code session: where it works (project, branch), how commands are
  * approved, and the switches for the right-hand pane. */
 
-import { FileDiff, FolderTree, Folder, GitBranch, ShieldAlert, SquareTerminal } from "lucide-react";
+import { FileDiff, FolderTree, Folder, GitBranch, ShieldAlert, SquareTerminal, Workflow } from "lucide-react";
 import Link from "next/link";
 
 import { cn } from "@aloe/ui/lib/utils";
@@ -22,6 +22,7 @@ type Props = {
 const TABS: Array<{ tab: WorkbenchTab; label: string; icon: typeof FileDiff }> = [
   { tab: "changes", label: "Changes", icon: FileDiff },
   { tab: "files", label: "Files", icon: FolderTree },
+  { tab: "graph", label: "Graph", icon: Workflow },
   { tab: "terminal", label: "Terminal", icon: SquareTerminal },
 ];
 

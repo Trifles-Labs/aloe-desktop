@@ -240,7 +240,7 @@ fn push_local_skill_index(state: &tauri::State<'_, AppState>) {
 
 /// Job kinds that run something on the user's machine, and so go through the command-trust gate.
 fn requires_command_approval(kind: &str) -> bool {
-    matches!(kind, "run_command" | "run_local_command" | "start_terminal_session" | "write_terminal_session" | "run_skill_script")
+    matches!(kind, "run_command" | "run_local_command" | "start_terminal_session" | "write_terminal_session" | "run_skill_script" | "graph_run")
 }
 
 pub async fn execute_job(app: AppHandle, job: AgentJob) {
@@ -616,6 +616,13 @@ async fn run_tool(
         "glob_files"             => glob_files(config, &job.input),
         "grep_files"             => grep_files(config, &job.input),
         "write_text_file"        => write_text_file(config, &job.input),
+        // Graphs (graph/mod.rs). Only graph_run executes anything, so only it needs approval.
+        "graph_read"             => crate::graph::read_job(config, &job.input),
+        "graph_edit"             => crate::graph::edit_job(app, config, &job.input),
+        "graph_plan"             => crate::graph::plan_job(config, &job.input),
+        "graph_run"              => crate::graph::run_job(app, config, &job.input),
+        "graph_wait"             => crate::graph::wait_job(config, &job.input).await,
+        "graph_stop"             => crate::graph::stop_job(config, &job.input).await,
         "list_local_files"       => list_files(config, &job.input),
         "read_local_file"        => read_file(config, &job.input),
         "write_local_file"       => update_file(config, &job.input),
@@ -824,10 +831,10 @@ mod tests {
 
     #[test]
     fn terminal_input_needs_the_same_approval_as_commands() {
-        for kind in ["run_command", "run_local_command", "start_terminal_session", "write_terminal_session", "run_skill_script"] {
+        for kind in ["run_command", "run_local_command", "start_terminal_session", "write_terminal_session", "run_skill_script", "graph_run"] {
             assert!(requires_command_approval(kind), "{kind} should need approval");
         }
-        for kind in ["read_terminal_session", "list_terminal_sessions", "stop_terminal_session", "read_file"] {
+        for kind in ["read_terminal_session", "list_terminal_sessions", "stop_terminal_session", "read_file", "graph_read", "graph_edit", "graph_plan"] {
             assert!(!requires_command_approval(kind), "{kind} should not need approval");
         }
     }

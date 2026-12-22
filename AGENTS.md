@@ -19,7 +19,7 @@ Debug builds talk to `http://127.0.0.1:8080`; release builds to `https://api.ask
 
 ```text
 src/                  React UI (entry main.tsx; platform.tsx fills aloe-ui's platform slots)
-src/code/             Aloe Code workspace: sessions, chatStore, editor, terminal, changes, files
+src/code/             Aloe Code workspace: sessions, chatStore, editor, terminal, changes, files, graph
 src/settings/         Desktop app settings pane, desktop controls context
 src/intro.tsx         First-run voice tour (own window: intro.html)
 src/voice-*.ts        Voice overlay UI (voice.html, overlay.html)
@@ -31,6 +31,7 @@ src-tauri/src/        Rust runtime:
   cua.rs computer.rs      Desktop control through bundled Cua Driver
   voice/                  hotkey, audio capture, realtime/relay STT, speech, overlay, latency
   code_chats.rs code_tools.rs project.rs workbench.rs changes.rs   Aloe Code
+  graph/               Aloe Code graphs: doc.rs (the .ipynb), kernel.rs + worker.py/.cjs, run.rs
   skills.rs               Skill bundle scripts: download by hash, first run of each version always asks; resolves the interpreter it can actually find (python/py -3, node/bun, bash, powershell/pwsh) before asking to run
   local_skills.rs         Skills in ~/.agents/skills (shared with other agents): index to backend, read/save/remove
   config.rs updater.rs notifications.rs

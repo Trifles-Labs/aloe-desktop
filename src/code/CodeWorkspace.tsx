@@ -9,7 +9,7 @@
  * Three columns: the project and its sessions (ProjectSidebar), the session's chat, and a
  * workbench with what the session changed, the project's files, and the commands it ran. */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { motion } from "framer-motion";
 import { Code2, Folder, FolderPlus, GitBranch, Loader2 } from "lucide-react";
@@ -21,12 +21,14 @@ import Select from "@aloe/ui/components/ui/Select";
 import { useAppState } from "@aloe/ui/contexts/AppStateContext";
 import { useAuth } from "@aloe/ui/contexts/AuthContext";
 import { EASE_OUT } from "@aloe/ui/lib/motion";
-import { stripHiddenContext } from "@aloe/ui/lib/utils";
+import { cn, stripHiddenContext } from "@aloe/ui/lib/utils";
 import type { AgentConfig, CommandTrustMode } from "../types";
 import { useSessionChanges, useTerminalSessions } from "./bridge";
 import ChangesPane from "./ChangesPane";
 import CodeHeader from "./CodeHeader";
 import FilesPane from "./FilesPane";
+import { isNotebook } from "./graph/bridge";
+import type { GraphFocus } from "./GraphPane";
 import ProjectSidebar, { type SidebarSession } from "./ProjectSidebar";
 import TerminalPane from "./TerminalPane";
 import Workbench from "./Workbench";
@@ -46,6 +48,9 @@ import {
   type WorkbenchPrefs,
   type WorkbenchTab,
 } from "./sessions";
+
+/* Monaco and the canvas load when the Graph pane is first opened. */
+const GraphPane = lazy(() => import("./GraphPane"));
 
 type Props = {
   config: AgentConfig;
@@ -248,9 +253,18 @@ export default function CodeWorkspace({ config, pendingCount, onAddProject }: Pr
   const runningCount = terminals.sessions.filter((session) => session.status.state === "running").length;
 
   const [openRequest, setOpenRequest] = useState<{ path: string; nonce: number } | null>(null);
+  const [graphFocus, setGraphFocus] = useState<GraphFocus | null>(null);
+  /* The pane may be covering the chat. Its own message box takes the focus. */
+  const askAboutGraph = () => {
+    if (workbench.expanded) updateWorkbench({ ...workbench, expanded: false });
+    window.setTimeout(() => window.dispatchEvent(new CustomEvent("aloe:focus-composer")), 50);
+  };
+  const graphOnScreen = workbench.open && workbench.tab === "graph" ? graphFocus : null;
+  const [graphRequest, setGraphRequest] = useState<{ path: string; nonce: number } | null>(null);
   const openInFiles = (path: string) => {
-    setOpenRequest((current) => ({ path, nonce: (current?.nonce ?? 0) + 1 }));
-    updateWorkbench({ ...workbench, open: true, tab: "files" });
+    const notebook = isNotebook(path);
+    (notebook ? setGraphRequest : setOpenRequest)((current) => ({ path, nonce: (current?.nonce ?? 0) + 1 }));
+    updateWorkbench({ ...workbench, open: true, tab: notebook ? "graph" : "files" });
   };
 
   if (isLoading || !token) {
@@ -379,11 +393,13 @@ export default function CodeWorkspace({ config, pendingCount, onAddProject }: Pr
         onAssignSession={recordCodeSession}
       />
 
-      <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
+      {/* Hidden, not removed, under an expanded pane: a reply in progress carries on. The pane only
+          shows from lg up, so below that the chat always does. */}
+      <main className={cn("flex min-w-0 flex-1 flex-col overflow-hidden", workbench.open && projectReady && workbench.expanded && "lg:hidden")}>
         <ChatPageClient
           routeBase="/app/code"
           workspace="code"
-          messageContext={activeProject ? codeSessionContext(branch) : null}
+          messageContext={activeProject ? codeSessionContext(branch, graphOnScreen) : null}
           projectPath={activeProject}
           emptyState={emptyState}
           header={header}
@@ -401,6 +417,11 @@ export default function CodeWorkspace({ config, pendingCount, onAddProject }: Pr
               <ChangesPane conversationId={paneSession} files={changes.files} error={changes.error} onRefresh={() => void changes.refresh()} onOpenFile={openInFiles} />
             ),
             files: <FilesPane projectPath={activeProject} conversationId={paneSession} changedPaths={changedPaths} openRequest={openRequest} />,
+            graph: (
+              <Suspense fallback={null}>
+                <GraphPane projectPath={activeProject} conversationId={paneSession} openRequest={graphRequest} onFocus={setGraphFocus} onAskAloe={askAboutGraph} />
+              </Suspense>
+            ),
             terminal: <TerminalPane conversationId={paneSession} sessions={terminals.sessions} onRefresh={() => void terminals.refresh()} />,
           }}
         />

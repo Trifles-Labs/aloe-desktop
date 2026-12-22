@@ -30,7 +30,7 @@ const MAX_TRACKED_SESSIONS: usize = 200;
 
 /// Job kinds that write the file at `input.path`.
 fn is_tracked_write(kind: &str) -> bool {
-    matches!(kind, "write_text_file" | "update_file" | "write_local_file" | "create_file" | "delete_file" | "write_binary_file")
+    matches!(kind, "write_text_file" | "update_file" | "write_local_file" | "create_file" | "delete_file" | "write_binary_file" | "graph_edit" | "graph_run")
 }
 
 /// A file's content at one moment.

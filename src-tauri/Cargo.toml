@@ -43,7 +43,7 @@ globset = "0.4"
 base64 = "0.22"
 # Desktop control (computer.rs): synthetic mouse/keyboard input and primary-display capture.
 enigo = "0.2"
-xcap = "0.0.12"
+xcap = "0.2.2"
 # png: Cua Driver returns PNG screenshots, re-encoded as JPEG before they go to the model (cua.rs).
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 # Push-to-talk voice (voice/): microphone capture and playback of Aloe's spoken reply.

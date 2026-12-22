@@ -11,6 +11,7 @@ mod desktop;
 mod executor;
 mod folder_access;
 mod fs;
+mod graph;
 mod models;
 mod notifications;
 mod overlay;
@@ -706,6 +707,42 @@ fn code_write_file(state: State<AppState>, path: String, content: String) -> Res
     workbench::write_text(&device_config(&state), &path, &content)
 }
 
+// The Graph pane (graph/mod.rs). Off the main thread: a notebook with pictures runs to megabytes.
+
+#[tauri::command]
+async fn graph_list(state: State<'_, AppState>, project: String) -> Result<serde_json::Value, String> {
+    let config = device_config(&state);
+    blocking(move || graph::list(&config, &project)).await
+}
+
+#[tauri::command]
+async fn graph_create(app: AppHandle, state: State<'_, AppState>, project: String, name: String) -> Result<serde_json::Value, String> {
+    let config = device_config(&state);
+    blocking(move || graph::create(&app, &config, &project, &name)).await
+}
+
+#[tauri::command]
+async fn graph_open(state: State<'_, AppState>, path: String) -> Result<serde_json::Value, String> {
+    let config = device_config(&state);
+    blocking(move || graph::open(&config, &path)).await
+}
+
+#[tauri::command]
+async fn graph_edit(state: State<'_, AppState>, path: String, operations: serde_json::Value) -> Result<serde_json::Value, String> {
+    let config = device_config(&state);
+    blocking(move || graph::edit_by_user(&config, &path, operations)).await
+}
+
+#[tauri::command]
+async fn graph_run(app: AppHandle, state: State<'_, AppState>, path: String, cells: Option<Vec<String>>) -> Result<String, String> {
+    graph::run_by_user(&app, &device_config(&state), &path, cells)
+}
+
+#[tauri::command]
+async fn graph_stop(app: AppHandle, state: State<'_, AppState>, path: String) -> Result<(), String> {
+    graph::stop_by_user(&app, &device_config(&state), &path).await
+}
+
 /// "Add project" in Aloe Code. A project is a granted folder like any other — it shows up under
 /// Folder access and is removed there — but unlike `add_folder` this answers with the path the user
 /// picked, including when it was already granted, so the workspace can select it.
@@ -844,6 +881,12 @@ pub fn run() {
             code_list_dir,
             code_read_file,
             code_write_file,
+            graph_list,
+            graph_create,
+            graph_open,
+            graph_edit,
+            graph_run,
+            graph_stop,
             local_skills::local_skills_list,
             local_skills::local_skills_refresh,
             local_skills::local_skills_open_folder,
@@ -942,6 +985,7 @@ pub fn run() {
             // Quitting mid-run must not leave the user with Aloe's green pointer.
             if let tauri::RunEvent::Exit = event {
                 cursor::restore();
+                graph::stop_everything();
             }
         });
 }

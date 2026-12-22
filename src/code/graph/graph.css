@@ -1,0 +1,51 @@
+@import "@xyflow/react/dist/base.css";
+
+/* React Flow in Aloe's colours, in every theme. */
+.aloe-graph.react-flow {
+  --xy-background-color: transparent;
+  --xy-background-pattern-dots-color: var(--edge);
+  --xy-edge-stroke: var(--ink-soft);
+  --xy-edge-stroke-width: 1.5;
+  --xy-edge-stroke-selected: var(--foreground);
+  --xy-connectionline-stroke: var(--moss);
+  --xy-connectionline-stroke-width: 1.5;
+}
+.aloe-graph .react-flow__attribution {
+  background: transparent;
+  color: var(--ink-soft);
+}
+
+/* Execution pins are arrows, data pins are dots. */
+.aloe-graph .aloe-exec {
+  clip-path: polygon(0 0, 55% 0, 100% 50%, 55% 100%, 0 100%);
+}
+.aloe-graph .aloe-exec-wire .react-flow__edge-path {
+  stroke: var(--foreground);
+  stroke-width: 2.5;
+}
+.aloe-graph .react-flow__handle {
+  transition: scale 120ms;
+}
+.aloe-graph .react-flow__handle:hover,
+.aloe-graph .react-flow__handle.connectingto {
+  scale: 1.35;
+}
+.aloe-graph .react-flow__node-frame {
+  pointer-events: none !important;
+}
+.aloe-graph .react-flow__node-frame .react-flow__resize-control {
+  pointer-events: all;
+}
+.aloe-graph .react-flow__selection,
+.aloe-graph .react-flow__nodesselection-rect {
+  background: color-mix(in srgb, var(--foreground) 6%, transparent);
+  border: 1px solid var(--ink-soft);
+}
+/* An editor's popups reach past its cell, so the cell being edited sits above the rest. */
+.aloe-graph .react-flow__node:has(.monaco-editor) {
+  z-index: 1001 !important;
+}
+.aloe-graph .monaco-editor {
+  --vscode-focusBorder: transparent;
+  outline: none;
+}

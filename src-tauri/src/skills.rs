@@ -279,7 +279,7 @@ struct Interpreter {
 /// Finds a program on PATH, trying the Windows executable extensions too. A name being present is
 /// not proof it works (the Windows Store `python` stub is a real file that only prints a message);
 /// that is caught when the run itself comes back with the stub's text.
-fn find_program(name: &str) -> Option<PathBuf> {
+pub(crate) fn find_program(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     let extensions: Vec<String> = if cfg!(target_os = "windows") {
         std::env::var("PATHEXT")

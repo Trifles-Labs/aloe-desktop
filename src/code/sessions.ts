@@ -116,9 +116,15 @@ export function storeLastCodeRoute(path: string) {
   }
 }
 
-export type WorkbenchTab = "changes" | "files" | "terminal";
+export type WorkbenchTab = "changes" | "files" | "graph" | "terminal";
 
-export type WorkbenchPrefs = { open: boolean; tab: WorkbenchTab; width: number };
+export type WorkbenchPrefs = {
+  open: boolean;
+  tab: WorkbenchTab;
+  width: number;
+  /** The pane takes the chat's room too. */
+  expanded?: boolean;
+};
 
 const WORKBENCH_KEY = "aloe_code_workbench";
 export const DEFAULT_WORKBENCH: WorkbenchPrefs = { open: false, tab: "changes", width: 440 };
@@ -172,7 +178,10 @@ export function projectParent(path: string): string {
    Only the branch is left, since it can change mid-session, plus today's date:
    the fixed system prompt can't carry a clock without voiding the prompt cache,
    but this block is part of the user's own message and replays byte for byte. */
-export function codeSessionContext(branch: string | null, now: Date = new Date()): string {
+export function codeSessionContext(branch: string | null, graph: { path: string; selected: string[]; failed: string[] } | null = null, now: Date = new Date()): string {
   const today = now.toLocaleDateString("en-CA"); // YYYY-MM-DD in the user's local time
-  return [branch ? `Git branch: ${branch}` : null, `Today: ${today}`].filter(Boolean).join("\n");
+  return [branch ? `Git branch: ${branch}` : null, `Today: ${today}`,
+    graph ? `Graph open on screen: ${graph.path}` : null,
+    graph?.selected.length ? `Selected nodes: ${graph.selected.slice(0, 40).join(", ")}` : null,
+    graph?.failed.length ? `Nodes that failed: ${graph.failed.slice(0, 40).join(", ")}` : null].filter(Boolean).join("\n");
 }
